@@ -42,7 +42,7 @@ $ops = 'D:\codex\projects\websearch-mcpserver\ops\windows'
 
 ### 登录自启与恢复
 
-计划任务 `WebSearchMCPServer-Native-Recovery` 以当前用户的 `LogonType=Interactive` 和最低权限运行；登录触发隐藏的 PowerShell 7 监督进程，每 10 秒检查健康，异常退出后尝试恢复，任务本身最多重试三次。通过以下命令检查或重新注册：
+计划任务 `WebSearchMCPServer-Native-Recovery` 以当前用户的 `LogonType=Interactive` 和最低权限运行；登录触发隐藏的 PowerShell 7 监督进程，每 10 秒检查健康。服务无维护停机标记时，无论退出码是否为零均尝试恢复，因此控制中心请求重启后也会重新拉起；`Stop-WebSearch.ps1` 写入 `stop.request` 时才会让监督程序保持停止。任务本身最多重试三次。通过以下命令检查或重新注册：
 
 ```powershell
 Get-ScheduledTask -TaskName WebSearchMCPServer-Native-Recovery
@@ -50,6 +50,12 @@ Get-ScheduledTask -TaskName WebSearchMCPServer-Native-Recovery
 ```
 
 已验证计划任务启动、正常停止/启动，以及精确终止 WebSearch 进程后的监督恢复。尚未实际注销、重新登录或重启 Windows；计划任务配置已核对，但这些系统级触发场景仍需后续维护窗口补验。
+
+维护时可执行以下恢复回归：脚本先核验监听进程归属，再请求服务优雅关闭，要求监督器自动启动新的健康进程且继续运行。此过程短暂中断服务，不更改密码或业务配置；回归失败时会尝试恢复服务。它覆盖控制中心重启使用的同一关闭链路，不需要管理员密码。
+
+```powershell
+& $pwsh -NoLogo -NoProfile -File "$ops\Test-WebSearchRecovery.ps1"
+```
 
 ### 备份
 

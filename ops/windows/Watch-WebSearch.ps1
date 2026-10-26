@@ -84,11 +84,8 @@ while ($true) {
         if (Test-Path -LiteralPath $stopRequest) { continue }
 
         $exitCode = $process.ExitCode
-        if (-not $forcedRestart -and $exitCode -eq 0 -and -not (Test-WebSearchHealth -Port $Port)) {
-            Write-WebSearchOperationalLog -Message "Supervisor observed a clean WebSearch exit on port $Port."
-            return
-        }
-
+        # Dashboard restart also exits successfully. Only stop.request means
+        # maintenance requested that the supervisor remain stopped.
         Write-WebSearchOperationalLog -Message "Supervisor will restart WebSearch after process exit on port $Port (exit=$exitCode, forced=$forcedRestart)."
     }
     catch {
