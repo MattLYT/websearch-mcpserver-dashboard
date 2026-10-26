@@ -237,9 +237,21 @@ docker build -t websearch-mcpserver .
 - **验收结果：** GitHub 零 Key 匿名 + PAT 双模、429/403 冷却（Retry-After / x-ratelimit-reset）、blob 走 contents API、搜索失败回 Bing `site:github.com`、抓取失败回 webfetch→Jina、typed-nil 防护（InitGithubEngine 返回接口类型）——真机全部验证通过
 - **详情指针：** [`.handoff/github-reddit-access.md`](.handoff/github-reddit-access.md)
 
+## 本机 Windows 原生部署维护约定
+
+此工作树同时是本机 WebSearch 实例的唯一日常维护位置。线上 MCP 入口保持 `http://127.0.0.1:8338/mcp`，控制台保持 `http://127.0.0.1:8338/dashboard/`。
+
+- 本机服务使用官方 GitHub Release 的 Windows x86_64 HTTP daemon；`-cli` 与 `-registry` 资产不是该服务。版本和 SHA-256 必须从同一正式 Release 核验。
+- 只通过 `ops/windows/` 的脚本启停、看状态、升级、备份和恢复。运行配置、凭证副本、数据库、抓取产物和日志放在 Git 忽略的 `runtime/`；不要打印或提交任何认证值。
+- API 凭证继续从当前运行账号的 Windows 用户环境注入；Dashboard 配置和密钥覆盖文件使用受 ACL 保护的运行目录。运行账号需是原用户，不切换到 SYSTEM。
+- 主服务只绑定 `127.0.0.1`。隔离验收使用另一端口及独立数据库副本，不与 Docker 容器同时打开同一数据文件。
+- 迁移和升级前在 `D:\CodexBackups\websearch-mcpserver\` 做受限备份并读回校验。回退时先停止原生任务，再恢复旧容器；不要删除旧容器、旧卷或旧镜像，也不要停止 Docker Desktop 或其他容器。
+- PZXM 只维护迁出说明和本项目路径索引，不再存放本服务的运行脚本、配置或日常验收记录。
+- 实际操作、验收分层、恢复步骤与限制见 [`docs/local/maintenance.md`](docs/local/maintenance.md)；每次正式切换在 `docs/local/acceptance/` 留一份可追溯记录。
+
 ### 运维待办
 
-- 本机部署 `D:\Programs\websearch` 仍为已下架的 `v3.10.0` 构建（备份 `websearch-mcpserver.exe.bak-pre-v3.10.0`），待升级 `v3.10.1`（下载 base Release 的 `websearch-mcpserver-windows-amd64.exe` 覆盖）；`everything.max_results: 10`；`cleanfetch.auto_proxy: true`；新供应商已配测试 Key（tinyfish/keenable 进 `apipool.engines`，github PAT 提额，search_history 已开启），`mcp_hub.fetch_mode: prefer` 激活远端抓取链
+- 本机实例已于 2026-10-26 迁移至本项目维护的官方 v3.10.2 Windows 原生进程，生产地址保持 `http://127.0.0.1:8338/mcp`；运行配置、凭证副本与数据仅位于被 Git 忽略且受 ACL 保护的 `runtime/`。启停、状态、备份、升级和 Docker 回退入口见 [`docs/local/maintenance.md`](docs/local/maintenance.md)，迁移验收与实际限制见 [`docs/local/acceptance/2026-10-26-windows-native.md`](docs/local/acceptance/2026-10-26-windows-native.md)。
 - **v3.10.0 下架记录（2026-10-25）：** GitHub Release `v3.10.0` / `v3.10.0-registry` 已删、远端与本地 tags 已删、MCP Registry 经 `registry-status.yml` 置 `deleted`（工作流日志复核：列表余 3.10.1 无 3.10.0）。GHCR 的 `v3.10.0` 镜像 tag 未删（历史版本镜像一律保留，与 3.9.x 同口径）
 - **发布流程教训（2026-10-24）：** `-registry` tag 推送不可重复——MCP Registry 同版本二次 publish 报 400 duplicate（首次已成功发布即占位）。误发版本用 `mcp-publisher status --status deleted`（已建 `.github/workflows/registry-status.yml` 运维工作流，OIDC 认证）下架；重发同版本 tag 必须钉同一 commit（构建可复现，产物 sha256 与 registry 元数据逐一致时可不重 publish）。registry 约束：`status active` 不允许携带 message
 - **发布流程教训（2026-10-25）：** 发版 tag 必须用 annotated tag（`git tag -a vX.Y.Z -m "变更日志"`）——release.yml 的 Release 正文取自 tag message，轻量 tag 会得到空正文（v3.10.1 曾中招，后用 `gh release edit --notes-file` 补救）。版本回收重编时，CHANGELOG 与 Release 日志把被回收版本的内容与修复合并为一个条目交付，不保留已下架版本的独立条目

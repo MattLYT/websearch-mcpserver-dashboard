@@ -61,3 +61,6 @@ pkg/dashboard/web/*.html
 *.log
 /.codegraph/
 /.playwright-mcp/
+
+# This checkout is the source project; local configuration, credentials and data live here only at runtime.
+/runtime/

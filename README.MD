@@ -22,6 +22,10 @@
 
 **免费、国内可用、结果可直接给 LLM 消费。** 无 Key 也能搜；有 Key 才用 Key。
 
+### 本机 Windows 部署
+
+本机原生服务固定使用 `http://127.0.0.1:8338/mcp`，控制台为 `http://127.0.0.1:8338/dashboard/`。启停、升级、备份、恢复和验收入口见 [`docs/local/maintenance.md`](docs/local/maintenance.md)。
+
 ---
 
 ## 架构一览
