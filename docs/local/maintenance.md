@@ -30,6 +30,16 @@ $ops = 'D:\codex\projects\websearch-mcpserver\ops\windows'
 
 状态脚本显示版本、正式地址、健康状态及监听进程 ID，不打印任何认证值。停止脚本会核验 8338 的监听进程确实是本项目对应版本的二进制；如果端口由其他进程占用，它会拒绝停止该进程。启动/确保脚本使用本项目的 PowerShell 7 监督任务。
 
+### 直接设置管理密码
+
+运行 `ops/windows/Set-WebSearchPassword.ps1` 会打开本机密码输入框。输入两次新密码后点击“设置并生效”，脚本会备份独立 Dashboard 配置到受保护的 `runtime/backups/password-<时间戳>/`，仅更新密码字段并保存 SHA-256 哈希，通过既有停止/启动脚本重启，然后验证新密码通过且空密码被拒绝。验证请求使用空设置预览，不修改业务设置；失败时尝试恢复原配置与服务。关闭未提交的输入框不会修改配置。
+
+```powershell
+& $pwsh -NoLogo -NoProfile -File "$ops\Set-WebSearchPassword.ps1"
+```
+
+本机入口使用当前用户已安装的 Python（含 tkinter 与 PyYAML），不要求旧密码；密码仅在输入框进程内处理，不进入命令参数或终端输出。此入口只服务于本机 `runtime/config/dashboard.yaml` 部署；配置了其他 overlay 路径时会拒绝操作。
+
 ### 登录自启与恢复
 
 计划任务 `WebSearchMCPServer-Native-Recovery` 以当前用户的 `LogonType=Interactive` 和最低权限运行；登录触发隐藏的 PowerShell 7 监督进程，每 10 秒检查健康，异常退出后尝试恢复，任务本身最多重试三次。通过以下命令检查或重新注册：
