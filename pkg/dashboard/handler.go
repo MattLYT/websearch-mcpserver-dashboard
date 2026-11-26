@@ -325,6 +325,16 @@ func (h *Handler) calls(w http.ResponseWriter, r *http.Request) {
 		Status: eventStatus(query.Get("status")), ErrorKind: eventErrorKind(query.Get("error_kind")),
 		Limit: eventLimit(limit),
 	}
+	if cursor := query.Get("before"); cursor != "" {
+		rawAt, rawID, ok := strings.Cut(cursor, ":")
+		at, atErr := strconv.ParseInt(rawAt, 10, 64)
+		id, idErr := strconv.ParseInt(rawID, 10, 64)
+		if !ok || atErr != nil || idErr != nil || at <= 0 || id <= 0 {
+			writeJSON(w, http.StatusBadRequest, map[string]any{"error": i18n.TCtx(r.Context(), "dashboard.traces.invalid_cursor")})
+			return
+		}
+		filter.BeforeAt, filter.BeforeID = at, id
+	}
 	switch query.Get("cache_hit") {
 	case "true", "false":
 		hit := query.Get("cache_hit") == "true"

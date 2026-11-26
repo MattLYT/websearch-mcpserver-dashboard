@@ -1,10 +1,10 @@
 import * as Dialog from '@radix-ui/react-dialog';
-import { useCallback, useEffect, useLayoutEffect, useRef, useState, type ComponentType, type MouseEvent } from 'react';
+import { useCallback, useEffect, useLayoutEffect, useRef, useState, type ComponentType, type MouseEvent, type PropsWithChildren } from 'react';
 import { api } from './api';
 import { DraftBar } from './DraftBar';
 import { useDraft } from './draft';
 import { setLanguage, t, useLocale } from './i18n';
-import { CommandPalette, CommandRegistry, Icon, destinationFromHash, destinationHash, navigationGroups, type Command, type Destination, type PageId } from './navigation';
+import { CommandPalette, CommandRegistry, NavigationContext, Icon, destinationFromHash, destinationHash, navigationGroups, type Command, type Destination, type PageId } from './navigation';
 import Overview, { type OverviewResponse } from './Overview';
 import { Preferences, appearanceOptions, languageOptions, usePreferences, type Appearance, type Brand } from './preferences';
 import './shell.css';
@@ -68,7 +68,8 @@ function NavContents({ page, brand, go, mobile = false }: {
   );
 }
 
-export default function App({ views }: { views?: RegisteredPages }) {
+const NoFeatures = ({ children }: PropsWithChildren<{ refresh: number }>) => <>{children}</>;
+export default function App({ views, Features = NoFeatures }: { views?: RegisteredPages; Features?: ComponentType<PropsWithChildren<{ refresh: number }>> }) {
   const locale = useLocale();
   const { refresh: refreshDraft } = useDraft();
   const [destination, setDestination] = useState(destinationFromHash);
@@ -104,7 +105,12 @@ export default function App({ views }: { views?: RegisteredPages }) {
 
   useLayoutEffect(() => { document.title = `${entry.label} · ${documentTitle}`; }, [entry.label, documentTitle]);
   useEffect(() => {
-    const update = () => setDestination(destinationFromHash());
+    function update() {
+      const next = destinationFromHash();
+      if (location.hash === '#events') history.replaceState(null, '', destinationHash(next));
+      setDestination(next);
+    }
+    if (location.hash === '#events') update();
     window.addEventListener('hashchange', update);
     return () => window.removeEventListener('hashchange', update);
   }, []);
@@ -125,7 +131,7 @@ export default function App({ views }: { views?: RegisteredPages }) {
     return () => window.removeEventListener('websearch:configuration-applied', onApplied);
   }, []);
 
-  function go(next: Destination) {
+  const go = useCallback((next: Destination) => {
     const hash = destinationHash(next);
     if (location.hash !== hash) history.pushState(null, '', hash);
     pendingPageFocus.current = paletteOpen || mobileOpen;
@@ -133,7 +139,7 @@ export default function App({ views }: { views?: RegisteredPages }) {
     setDestination(next);
     setMobileOpen(false);
     window.scrollTo(0, 0);
-  }
+  }, [paletteOpen, mobileOpen]);
 
   useLayoutEffect(() => {
     if (!focusAfterNavigation.current) return;
@@ -216,7 +222,7 @@ export default function App({ views }: { views?: RegisteredPages }) {
 
   const isApple = /Mac|iPhone|iPad/.test(navigator.platform);
   return (
-    <CommandRegistry.Provider value={register}>
+    <CommandRegistry.Provider value={register}><NavigationContext.Provider value={go}><Features refresh={refresh}>
       <div className="next-frame">
         <a className="next-skip" href="#next-content" onClick={event => { event.preventDefault(); headingRef.current?.focus(); }}>{t('web.next.skip_content')}</a>
         <aside className="next-rail"><NavContents page={page} brand={brand} go={go} /></aside>
@@ -279,6 +285,6 @@ export default function App({ views }: { views?: RegisteredPages }) {
         </div>
       </div>
       <DraftBar />
-    </CommandRegistry.Provider>
+    </Features></NavigationContext.Provider></CommandRegistry.Provider>
   );
 }

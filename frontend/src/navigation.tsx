@@ -57,6 +57,7 @@ export function navigationGroups(): Array<{ label: string; pages: Page[] }> {
 
 export function destinationFromHash(): Destination {
   const [id, item] = location.hash.slice(1).split('/');
+  if (id === 'events') return { page: 'traces' };
   const page = PAGE_IDS.find(candidate => candidate === id) ?? 'overview';
   if (!item || id !== page) return { page };
   try {
@@ -68,6 +69,13 @@ export function destinationFromHash(): Destination {
 
 export function destinationHash({ page, item }: Destination): string {
   return `#${page}${item ? `/${encodeURIComponent(item)}` : ''}`;
+}
+
+export const NavigationContext = createContext<((destination: Destination) => void) | null>(null);
+export function useNavigate() {
+  const navigate = useContext(NavigationContext);
+  if (!navigate) throw new Error('Dashboard navigation context is required');
+  return navigate;
 }
 
 export type Command = {

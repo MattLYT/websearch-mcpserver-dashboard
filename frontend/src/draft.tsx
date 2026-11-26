@@ -1,6 +1,6 @@
 import { createContext, useContext, useEffect, useRef, useState, type ReactNode } from 'react';
 import { api, ApiError } from './api';
-import { t } from './i18n';
+import { t, useLocale } from './i18n';
 
 export type SettingValue = null | boolean | number | string | SettingValue[] | { [key: string]: SettingValue };
 type Values = Record<string, SettingValue>;
@@ -83,6 +83,7 @@ function settingsResultMatches(result: SettingsResult, draft: Values) {
 }
 
 function useDraftModel() {
+  const locale = useLocale();
   const [settings, setSettings] = useState<SettingsView>();
   const [loadError, setLoadError] = useState('');
   const [buffer, setBuffer] = useState(emptyDraft);
@@ -118,7 +119,7 @@ function useDraftModel() {
     const load = new AbortController();
     void refresh(load.signal);
     return () => load.abort();
-  }, []);
+  }, [locale]);
 
   const fieldReason = (key: string) => !canWrite || !settings ? writeReason : fieldBlock(settings, key);
   const value = (key: string) => Object.hasOwn(draft, key) ? draft[key] : settings && saved(settings)[key];
@@ -173,13 +174,15 @@ function useDraftModel() {
     setHasCredentials(true);
   }
 
-  async function securePost<T>(path: string, payload: object): Promise<T> {
+  async function adminRequest<T>(path: string, init: RequestInit = {}, next?: DraftCredentials): Promise<T> {
+    remember(next);
     const auth = credentials.current;
     if (!auth?.password || (settings?.admin_username_configured && !auth.username)) throw new Error(t('web.msg.cancelled_this_action_needs_the_admin_password'));
-    const headers: Record<string, string> = { 'X-Admin-Password': auth.password, 'Content-Type': 'application/json' };
-    if (settings?.admin_username_configured && auth.username) headers['X-Admin-User'] = auth.username;
+    const headers = new Headers(init.headers);
+    headers.set('X-Admin-Password', auth.password);
+    if (settings?.admin_username_configured && auth.username) headers.set('X-Admin-User', auth.username);
     try {
-      return await api<T>(path, { method: 'POST', headers, body: JSON.stringify(payload), signal: AbortSignal.timeout(5000) });
+      return await api<T>(path, { ...init, headers, redirect: 'error', signal: init.signal ?? AbortSignal.timeout(10000) });
     } catch (error) {
       if (isApiStatus(error, 401, 403)) {
         credentials.current = undefined;
@@ -187,6 +190,10 @@ function useDraftModel() {
       }
       throw error;
     }
+  }
+
+  function securePost<T>(path: string, payload: object): Promise<T> {
+    return adminRequest<T>(path, { method: 'POST', headers: { 'Content-Type': 'application/json' }, body: JSON.stringify(payload) });
   }
 
   async function handleWriteError(error: unknown) {
@@ -324,7 +331,7 @@ function useDraftModel() {
   }
 
   return {
-    settings, revision, draft, errors, count: keys.size, phase, canWrite, writeReason, fieldReason, value, stage, setFieldError,
+    settings, loadError, adminRequest, revision, draft, errors, count: keys.size, phase, canWrite, writeReason, fieldReason, value, stage, setFieldError,
     undo, refresh, review, diff, cancelReview, save, conflicts, reconcile, hasCredentials, message, restart, retryRestart,
     pendingRestart: Boolean(restart || Object.keys(settings?.pending_changes ?? {}).length),
   };
