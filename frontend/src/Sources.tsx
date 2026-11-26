@@ -175,10 +175,11 @@ function Quotas({ source, item, compact = false }: { source: Source; item?: Quot
   const fetchAvailable = source.id === 'tinyfish' && fetchUsed !== undefined && Boolean(fetchLimit);
   const fetchReset = typeof details.fetch_reset_at === 'string' ? details.fetch_reset_at : undefined;
   const reset = local && 'reset_at' in local ? local.reset_at : undefined;
+  const QuotaHeading = compact ? 'h3' : 'h4';
   return <div className="next-source-quotas" data-compact={compact || undefined}>
     {failed && <p className="next-source-quota-warning">{t(fetchAvailable ? 'web.sources.official_search_failed' : 'web.quota.official_failed')}{local?.status === 'available' && ` · ${t('web.sources.local_fallback')}`}</p>}
     {(official || fetchAvailable || typeof details.fetch_error === 'string') && <section aria-label={t('web.quota.official')}>
-      <h4>{t('web.quota.official')}{!compact && official?.plan && <small>{official.plan}</small>}</h4>
+      <QuotaHeading>{t('web.quota.official')}{!compact && official?.plan && <small>{official.plan}</small>}</QuotaHeading>
       {official && <QuotaMeter label={source.id === 'tinyfish' ? t('web.quota.tinyfish_search_reference') : t('web.quota.credits')} {...official} unit={unit} compact={compact} />}
       {source.id === 'tinyfish' && (fetchUsed !== undefined && fetchLimit ? <QuotaMeter label={t('web.quota.fetch')} used={fetchUsed} limit={fetchLimit} remaining={Math.max(0, fetchLimit - fetchUsed)} unit={unit} compact={compact} /> : <p className="next-source-quota-warning">{t('web.quota.fetch_failed')}</p>)}
       {!compact && source.id === 'tinyfish' && fetchAvailable && fetchReset && fetchReset !== official?.reset_at && <p>{t('web.quota.fetch')} · {t('web.label.next_automatic_reset')} · <time dateTime={fetchReset}>{date(fetchReset)}</time></p>}
@@ -190,7 +191,7 @@ function Quotas({ source, item, compact = false }: { source: Source; item?: Quot
       {!compact && official && (official.reset_at || source.id === 'tavily') && <p>{t('web.label.next_automatic_reset')} · {official.reset_at ? <time dateTime={official.reset_at}>{date(official.reset_at)}</time> : t('web.quota.tavily_reset')}</p>}
     </section>}
     {local?.status === 'available' ? <section aria-label={t('web.quota.local')}>
-      <h4>{t('web.quota.local')}</h4><QuotaMeter label={t('web.quota.search')} {...local} unit={t('web.quota.calls')} compact={compact} />
+      <QuotaHeading>{t('web.quota.local')}</QuotaHeading><QuotaMeter label={t('web.quota.search')} {...local} unit={t('web.quota.calls')} compact={compact} />
       {!compact && reset && <p>{t('web.label.next_automatic_reset')} · <time dateTime={reset}>{date(reset)}</time></p>}
     </section> : (!compact && (source.quota_queryable || item)) && <p>{t('web.quota.local')} · {t('web.quota.no_data')}</p>}
     {!official && !local && !failed && item?.status === 'not_configured' && <p>{t('web.status.not_configured')}</p>}
@@ -204,7 +205,7 @@ function SourceEntry({ source, now, item, selected, open }: { source: Source; no
     if (!(event.target as HTMLElement).closest('button,input,label,.next-source-switch')) open(source.id, event.currentTarget.querySelector('button') ?? undefined);
   }}>
     <div className="next-source-identity">
-      <button type="button" aria-label={source.name} aria-expanded={selected} aria-haspopup="dialog" onClick={event => open(source.id, event.currentTarget)}><i aria-hidden="true"><Icon name={categories[source.category]?.icon ?? 'layers'} /></i><span><strong>{source.name}</strong><small>{t(categories[source.category]?.label ?? 'web.label.sources')}</small></span></button>
+      <h2><button type="button" aria-label={source.name} aria-expanded={selected} aria-haspopup="dialog" onClick={event => open(source.id, event.currentTarget)}><i aria-hidden="true"><Icon name={categories[source.category]?.icon ?? 'layers'} /></i><span><strong>{source.name}</strong><small>{t(categories[source.category]?.label ?? 'web.label.sources')}</small></span></button></h2>
       <SourceSwitch source={source} />
     </div>
     <div className="next-source-participation"><SourceState source={source} now={now} /><p title={source.condition}>{source.participation || source.condition}</p></div>

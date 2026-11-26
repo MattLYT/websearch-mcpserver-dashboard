@@ -1,5 +1,5 @@
 :is(.cap-workspace, .cap-lab, .cap-modal, .cap-source-options, .set-core) {
-  --cap-focus: color-mix(in srgb, var(--brand-accent, var(--accent)) 48%, var(--ink));
+  --cap-focus: var(--focus-accent);
   --cap-tint: color-mix(in srgb, var(--brand-accent, var(--accent)) 10%, var(--panel));
   --cap-control-border: color-mix(in srgb, var(--muted) 44%, var(--panel));
 }
@@ -125,8 +125,8 @@
 
 @media (max-width: 760px) {
   .cap-workspace { grid-template-columns: minmax(0, 1fr); gap: 13px; }
-  .cap-module-menu { position: static; display: flex; gap: 3px; max-width: 100%; overflow-x: auto; padding: 3px; }
-  .cap-module-menu a { flex: 0 0 auto; white-space: nowrap; }
+  .cap-module-menu { position: static; display: flex; flex-wrap: wrap; gap: 4px 6px; min-width: 0; }
+  .cap-module-menu a { display: inline-flex; align-items: center; min-height: 44px; max-width: 100%; overflow-wrap: anywhere; }
   .cap-lab-grid { grid-template-columns: minmax(0, 1fr); }
 }
 @media (max-width: 500px) {

@@ -483,24 +483,24 @@ export default function Traces({ item, refresh }: { item?: string; refresh: numb
       {load.error && <div className="trace-feedback trace-error"><p role="alert">{t('web.note.read_failed')}{load.error}</p><TraceButton onClick={load.retry}>{t('web.overviewNext.retry')}</TraceButton></div>}
       {load.value && (calls.length ? <>
         <div className="trace-table-scroll" ref={scrollRef} tabIndex={0} role="region" aria-label={t('web.tracesNext.recent_calls')}>
-          <table className="trace-table">
-            <thead><tr>
-              <th scope="col">{t('web.label.time')}</th><th scope="col">{t('web.label.tool')}</th><th scope="col">{t('web.label.application_project')}</th>
-              <th scope="col">{t('web.label.status')}</th><th scope="col">{t('web.label.latency')}</th><th scope="col">{t('web.label.results')}</th><th scope="col">{t('web.label.error_summary')}</th>
+          <table className="trace-table" role="table">
+            <thead role="rowgroup"><tr role="row">
+              <th scope="col" role="columnheader">{t('web.label.time')}</th><th scope="col" role="columnheader">{t('web.label.tool')}</th><th scope="col" role="columnheader">{t('web.label.application_project')}</th>
+              <th scope="col" role="columnheader">{t('web.label.status')}</th><th scope="col" role="columnheader">{t('web.label.latency')}</th><th scope="col" role="columnheader">{t('web.label.results')}</th><th scope="col" role="columnheader">{t('web.label.error_summary')}</th>
             </tr></thead>
-            <tbody>{calls.map((row, index) => <tr key={row.id} data-selected={row.id === selectedId} onClick={() => openRow(row.id)}>
-              <th scope="row"><button type="button" className="trace-row-open" ref={element => { if (element) buttons.current.set(row.id, element); else buttons.current.delete(row.id) }}
+            <tbody role="rowgroup">{calls.map((row, index) => <tr role="row" key={row.id} data-selected={row.id === selectedId} onClick={() => openRow(row.id)}>
+              <th scope="row" role="rowheader"><button type="button" className="trace-row-open" ref={element => { if (element) buttons.current.set(row.id, element); else buttons.current.delete(row.id) }}
                 onClick={event => { event.stopPropagation(); openRow(row.id) }} onKeyDown={event => moveRow(index, event)}
                 aria-haspopup="dialog" aria-expanded={row.id === selectedId} aria-controls={row.id === selectedId ? 'trace-inspector' : undefined}
                 aria-label={t('web.tracesNext.inspect_row', { Tool: row.tool, Time: logTime(row.occurred_at, locale) })}>
                 <time dateTime={row.occurred_at}>{logTime(row.occurred_at, locale)}</time>
               </button></th>
-              <td><code>{row.tool}</code></td>
-              <td><strong className="trace-app">{applicationName(row.application)}</strong><small title={t('web.note.self_reported_project_label_not_verified_by_the_system')}>{row.project || t('web.label.untagged_project')}</small></td>
-              <td><span className={`trace-status ${statusClass(row)}`}>{statusLabel(row)}</span></td>
-              <td className="trace-numeric">{number.format(row.duration_ms)} ms</td>
-              <td className="trace-numeric">{number.format(row.result_count)}</td>
-              <td><span className="trace-summary" title={row.error_summary}>{row.error_summary || '—'}</span></td>
+              <td role="cell"><code>{row.tool}</code></td>
+              <td role="cell"><strong className="trace-app">{applicationName(row.application)}</strong><small title={t('web.note.self_reported_project_label_not_verified_by_the_system')}>{row.project || t('web.label.untagged_project')}</small></td>
+              <td role="cell"><span className={`trace-status ${statusClass(row)}`}>{statusLabel(row)}</span></td>
+              <td role="cell" className="trace-numeric">{number.format(row.duration_ms)} ms</td>
+              <td role="cell" className="trace-numeric">{number.format(row.result_count)}</td>
+              <td role="cell" className="trace-summary-cell" data-empty={!row.error_summary}><span className="trace-summary" title={row.error_summary}>{row.error_summary || '—'}</span></td>
             </tr>)}</tbody>
           </table>
         </div>

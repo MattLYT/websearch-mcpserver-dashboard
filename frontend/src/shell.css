@@ -12,7 +12,7 @@ body { margin: 0; }
 }
 
 .next-frame, .next-command, .next-preferences, .next-mobile-rail {
-  --next-focus: color-mix(in srgb, var(--brand-accent, var(--accent)) 55%, var(--ink));
+  --next-focus: var(--focus-accent);
   --next-accent-fill: color-mix(in srgb, var(--brand-accent, var(--accent)) 10%, var(--panel));
 }
 
@@ -186,11 +186,6 @@ body { margin: 0; }
 .next-heading { justify-content: space-between; margin-block-end: var(--gap); }
 .next-heading h1 { margin: 0; font-size: clamp(25px, 2vw, 32px); letter-spacing: -.035em; font-weight: 650; scroll-margin-top: calc(var(--topbar) + 12px); }
 
-
-
-
-
-
 .next-mobile-toggle, .next-mobile-overlay, .next-mobile-rail { display: none; }
 .next-command-overlay, .next-mobile-overlay {
   position: fixed;
@@ -228,6 +223,7 @@ body { margin: 0; }
 }
 .next-command-query input::placeholder { color: var(--muted); opacity: 1; }
 .next-command-query input:focus-visible { outline: 0; }
+.next-command-query:has(input:focus-visible) { box-shadow: inset 0 -2px var(--next-focus); }
 .next-command-query:has(input:focus-visible) > svg { color: var(--next-focus); }
 .next-command button.next-command-esc { color: var(--muted); padding: 3px; }
 .next-command button.next-command-esc:hover { color: var(--ink); }
@@ -298,4 +294,24 @@ html:has(.next-draft-bar[data-active]) .next-main { padding-block-end: var(--nex
 
 @media (prefers-reduced-motion: reduce) {
   .next-refresh-status[data-status='loading'] + .next-refresh svg { animation: none; }
+}
+
+/* Keep the new layer visually connected to the control that opened it. */
+@media (prefers-reduced-motion: no-preference) {
+  .next-command[data-state='open'], .next-preferences[data-state='open'],
+  .next-draft-dialog[data-state='open'], .next-draft-bar[data-active] {
+    animation: next-layer-arrive 170ms ease-out both;
+  }
+  .next-nav-group a, .next-segments button, .settings-subnav a {
+    transition: background-color 150ms ease-out, color 150ms ease-out;
+  }
+  @keyframes next-layer-arrive {
+    from { opacity: 0; translate: 0 5px; }
+    to { opacity: 1; translate: 0 0; }
+  }
+}
+.next-preferences .next-pref-reset, .next-command .next-command-esc { min-height: 24px; }
+@media (max-width: 600px) {
+  .next-topbar .next-round, .next-close-nav, .next-search-pill { min-width: 44px; min-height: 44px; }
+  .next-segments button, .next-command-option { min-height: 36px; }
 }

@@ -62,7 +62,7 @@ function SettingsPolicy() {
   }
 
   return <section className="settings-data-panel" aria-labelledby="quota-policy-title">
-    <header className="settings-data-header"><div><h3 id="quota-policy-title">{t('web.settingsData.quota_policy')}</h3>
+    <header className="settings-data-header"><div><h2 id="quota-policy-title">{t('web.settingsData.quota_policy')}</h2>
       <p>{t('web.settingsData.quota_policy_help')}</p></div></header>
     {!draft.settings
       ? <DataReadNote loading={!draft.loadError} error={draft.loadError} />
@@ -259,7 +259,7 @@ export default function SettingsQuota({ refresh }: { refresh: number }) {
     <SettingsPolicy />
     <section className="settings-data-panel" aria-labelledby="quota-ledger-title">
       <header className="settings-data-header">
-        <div><h3 id="quota-ledger-title">{t('web.settingsData.ledger')}</h3><p>{t('web.settingsData.ledger_help')}</p></div>
+        <div><h2 id="quota-ledger-title">{t('web.settingsData.ledger')}</h2><p>{t('web.settingsData.ledger_help')}</p></div>
         <div className="settings-data-actions">
           <button type="button" ref={refreshButton} disabled={snapshot.loading || busy} onClick={() => void snapshot.reload()}>{t('web.settingsData.quota_reload')}</button>
           {rows.some(item => officialProvider(item.provider) && item.configured) && <button type="button" title={runtime.reason}

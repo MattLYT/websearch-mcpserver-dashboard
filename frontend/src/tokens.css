@@ -89,3 +89,5 @@
 code, pre, kbd, samp { font-family: var(--font-mono); }
 
 
+
+:root { --focus-accent: color-mix(in srgb, var(--brand-accent, var(--accent)) 32%, var(--ink)); }

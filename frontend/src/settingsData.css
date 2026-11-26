@@ -1,7 +1,7 @@
 .settings-data-stack { display: grid; gap: 16px; min-width: 0; }
 .settings-data-panel { min-width: 0; border: 1px solid var(--line); border-radius: var(--radius-panel); background: var(--panel); }
 .settings-data-header { display: flex; align-items: flex-start; flex-wrap: wrap; justify-content: space-between; gap: 8px 12px; padding: 16px 18px 10px; }
-.settings-data-header h3, .settings-storage-row h4 { margin: 0; color: var(--ink); font-size: 15px; font-weight: 650; }
+.settings-data-header h2, .settings-storage-row h3 { margin: 0; color: var(--ink); font-size: 15px; font-weight: 650; }
 .settings-data-header p { margin: 4px 0 0; color: var(--muted); font-size: 12px; }
 .settings-data-panel > :is(.settings-data-note, .settings-data-error) { margin: 8px 18px 13px; }
 .settings-data-note { color: var(--muted); font-size: 12px; }
@@ -67,7 +67,7 @@
 
 .settings-storage-list { padding: 0 18px 12px; }
 .settings-storage-row { display: flex; flex-wrap: wrap; justify-content: space-between; gap: 9px 12px; padding-block: 13px; border-top: 1px solid var(--line); }
-.settings-storage-row h4 { font-size: 13px; }
+.settings-storage-row h3 { font-size: 13px; }
 .settings-storage-row p { margin: 4px 0 0; }
 .settings-storage-row dl { display: flex; flex-wrap: wrap; gap: 7px 18px; margin: 6px 0 0; font-variant-numeric: tabular-nums; }
 .settings-storage-row dt { color: var(--muted); font-size: 11px; }

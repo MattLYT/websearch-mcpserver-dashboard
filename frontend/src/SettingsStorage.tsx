@@ -83,7 +83,7 @@ export default function SettingsStorage({ refresh }: { refresh: number }) {
   ] as const
   return <section className="settings-data-panel" aria-labelledby="settings-storage-title">
     <header className="settings-data-header">
-      <div><h3 id="settings-storage-title">{t('web.storage.heading')}</h3><p>{t('web.storage.scope')}</p></div>
+      <div><h2 id="settings-storage-title">{t('web.storage.heading')}</h2><p>{t('web.storage.scope')}</p></div>
       <button type="button" ref={refreshButton} disabled={snapshot.loading || busy} onClick={() => void snapshot.reload()}>{t('web.storage.refresh')}</button>
     </header>
     <DataReadNote loading={snapshot.loading} error={snapshot.error} stale={Boolean(snapshot.data)} />
@@ -93,7 +93,7 @@ export default function SettingsStorage({ refresh }: { refresh: number }) {
         const row = snapshot.data![kind]
         const fetchStats = kind === 'fetchdata' ? snapshot.data!.fetchdata : undefined
         return <section key={kind} aria-label={title} className="settings-storage-row">
-          <div><h4>{title}</h4>
+          <div><h3>{title}</h3>
             {row.error ? <p className="settings-data-error" role="alert">{row.error}</p> :
               !row.enabled ? <p className="settings-data-note">{t('web.storage.disabled')}</p> :
                 <dl>
