@@ -2,7 +2,7 @@
 param(
     [string]$ConfigPath = (Join-Path $PSScriptRoot '..\..\runtime\config\config.yaml'),
     [string]$TaskName = 'WebSearchMCPServer-Native-Recovery',
-    [ValidateRange(1, 65535)][int]$Port = 8338,
+    [ValidateRange(1, 65535)][int]$Port = 8348,
     [ValidateRange(5, 180)][int]$TimeoutSeconds = 60
 )
 
@@ -20,9 +20,11 @@ if ($rollback.container_name -ne 'websearch-mcpserver' -or
     $rollback.volume_mount -ne '/data' -or
     -not $rollback.volume_read_write -or
     $rollback.published_host_ip -ne '127.0.0.1' -or
-    $rollback.published_host_port -ne $Port) {
+    $rollback.published_host_port -ne 8338) {
     throw 'Docker rollback metadata does not match the expected WebSearch container or restart policy.'
 }
+# The preserved container keeps its original binding; Port addresses the native service.
+$dockerPort = [int]$rollback.published_host_port
 
 # A container name alone is not a safe rollback identity: Compose may recreate
 # it. Verify the preserved entity, image, data volume and loopback binding
@@ -70,15 +72,6 @@ if ($listeners.Count -gt 0) {
     if ($nativeProcesses.Count -gt 0) {
         & (Join-Path $PSScriptRoot 'Stop-WebSearch.ps1') -ConfigPath $ConfigPath -Port $Port
     }
-    elseif ((Test-WebSearchHealth -Port $Port) -and $container.State.Running) {
-        if ($task -and $task.State -eq 'Running') {
-            Stop-ScheduledTask -TaskName $TaskName
-        }
-        & docker update "--restart=$($rollback.restart_policy)" $rollback.container_name | Out-Null
-        if ($LASTEXITCODE -ne 0) { throw 'Could not restore the original Docker restart policy.' }
-        Write-Output "The preserved Docker service is already healthy on 127.0.0.1:$Port."
-        return
-    }
     else {
         throw "Port $Port is held by a process outside this project; no process was stopped."
     }
@@ -104,7 +97,16 @@ foreach ($orphan in $orphans) {
 }
 
 if (@(Get-WebSearchListeners -Port $Port).Count -gt 0) {
-    throw "Port $Port is still occupied; Docker was not started."
+    throw "Native port $Port is still occupied; Docker was not started."
+}
+if ((Test-WebSearchHealth -Port $dockerPort) -and $container.State.Running) {
+    & docker update "--restart=$($rollback.restart_policy)" $rollback.container_name | Out-Null
+    if ($LASTEXITCODE -ne 0) { throw 'Could not restore the original Docker restart policy.' }
+    Write-Output "The preserved Docker service is already healthy on 127.0.0.1:$dockerPort."
+    return
+}
+if (@(Get-WebSearchListeners -Port $dockerPort).Count -gt 0) {
+    throw "Port $dockerPort is still occupied; Docker was not started."
 }
 
 & docker update "--restart=$($rollback.restart_policy)" $rollback.container_name | Out-Null
@@ -115,9 +117,9 @@ if ($LASTEXITCODE -ne 0) { throw 'Could not start the preserved Docker container
 $deadline = [DateTime]::UtcNow.AddSeconds($TimeoutSeconds)
 do {
     Start-Sleep -Seconds 1
-    if (Test-WebSearchHealth -Port $Port) {
-        Write-Output "Docker rollback is healthy on 127.0.0.1:$Port. The original Docker volume was left intact."
+    if (Test-WebSearchHealth -Port $dockerPort) {
+        Write-Output "Docker rollback is healthy on 127.0.0.1:$dockerPort. The original Docker volume was left intact."
         return
     }
 } while ([DateTime]::UtcNow -lt $deadline)
-throw "The Docker container did not pass health on port $Port. Inspect only the WebSearch container and its logs."
+throw "The Docker container did not pass health on port $dockerPort. Inspect only the WebSearch container and its logs."

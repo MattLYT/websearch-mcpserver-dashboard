@@ -1,7 +1,7 @@
 [CmdletBinding()]
 param(
     [string]$ConfigPath = (Join-Path $PSScriptRoot '..\..\runtime\config\config.yaml'),
-    [ValidateRange(1, 65535)][int]$Port = 8338,
+    [ValidateRange(1, 65535)][int]$Port = 8348,
     [string]$Version,
     [ValidateRange(5, 300)][int]$TimeoutSeconds = 180,
     [string]$TaskName = 'WebSearchMCPServer-Native-Recovery'
@@ -13,25 +13,25 @@ $versionTag = Get-WebSearchVersion -Version $Version
 $binary = Get-WebSearchBinaryPath -Version $Version
 Import-WebSearchUserEnvironment
 $env:WEBSEARCH_CONFIG = $config
-$stopRequest = Join-Path $script:WebSearchRuntimeRoot 'logs\stop.request'
-Remove-Item -LiteralPath $stopRequest -Force -ErrorAction SilentlyContinue
+$stopRequest = Get-WebSearchStopRequestPath -Port $Port
+if (Test-Path -LiteralPath $stopRequest) { Remove-Item -LiteralPath $stopRequest -Force -ErrorAction Stop }
 
 $task = Get-ScheduledTask -TaskName $TaskName -ErrorAction SilentlyContinue
 if ($task) {
     if ($task.State -eq 'Disabled') { Enable-ScheduledTask -TaskName $TaskName | Out-Null }
     $task = Get-ScheduledTask -TaskName $TaskName
-    if ($task.State -ne 'Running') { Start-ScheduledTask -TaskName $TaskName }
+    if ($task.State -ne 'Running') { Start-ScheduledTask -TaskName $TaskName -ErrorAction Stop }
 
     $deadline = [DateTime]::UtcNow.AddSeconds($TimeoutSeconds)
     do {
         Start-Sleep -Milliseconds 500
-        if (Test-WebSearchHealth -Port $Port) {
+        if ((Test-WebSearchHealth -Port $Port) -and (Get-ScheduledTask -TaskName $TaskName).State -eq 'Running') {
             Write-Output "WebSearch is healthy on 127.0.0.1:$Port under the PowerShell 7 supervisor."
             return
         }
     } while ([DateTime]::UtcNow -lt $deadline)
 
-    throw "The PowerShell 7 supervisor task did not establish WebSearch health on port $Port within $TimeoutSeconds seconds."
+    throw "WebSearch health and supervisor task '$TaskName' were not both active on port $Port within $TimeoutSeconds seconds."
 }
 
 if (Test-WebSearchHealth -Port $Port) {

@@ -8,10 +8,10 @@ param(
 Add-Type -AssemblyName System.IO.Compression
 
 $activeVersion = Get-WebSearchVersion
-$wasHealthy = Test-WebSearchHealth -Port 8338
+$wasHealthy = Test-WebSearchHealth -Port 8348
 $existingTask = Get-ScheduledTask -TaskName 'WebSearchMCPServer-Native-Recovery' -ErrorAction SilentlyContinue
-if (-not $wasHealthy -and ((Test-WebSearchPortOpen -Port 8338) -or ($existingTask -and $existingTask.State -eq 'Running'))) {
-    throw 'WebSearch health is unavailable while port 8338 or its supervisor is active; no backup was taken.'
+if (-not $wasHealthy -and ((Test-WebSearchPortOpen -Port 8348) -or ($existingTask -and $existingTask.State -eq 'Running'))) {
+    throw 'WebSearch health is unavailable while port 8348 or its supervisor is active; no backup was taken.'
 }
 $stoppedHere = $false
 $backupSucceeded = $false
@@ -21,11 +21,11 @@ $archive = Join-Path $backupDirectory 'websearch-runtime.zip'
 
 try {
     if ($wasHealthy) {
-        & (Join-Path $PSScriptRoot 'Stop-WebSearch.ps1') -Port 8338 | Out-Null
+        & (Join-Path $PSScriptRoot 'Stop-WebSearch.ps1') -Port 8348 | Out-Null
         $stoppedHere = $true
     }
     $supervisor = Get-ScheduledTask -TaskName 'WebSearchMCPServer-Native-Recovery' -ErrorAction SilentlyContinue
-    if ((Test-WebSearchPortOpen -Port 8338) -or ($supervisor -and $supervisor.State -eq 'Running')) {
+    if ((Test-WebSearchPortOpen -Port 8348) -or ($supervisor -and $supervisor.State -eq 'Running')) {
         throw 'WebSearch or its supervisor is still active; refusing an inconsistent runtime backup.'
     }
 
@@ -140,6 +140,6 @@ try {
 }
 finally {
     if ($stoppedHere -and (-not $LeaveStopped -or -not $backupSucceeded)) {
-        & (Join-Path $PSScriptRoot 'Start-WebSearch.ps1') -Port 8338 | Out-Null
+        & (Join-Path $PSScriptRoot 'Start-WebSearch.ps1') -Port 8348 | Out-Null
     }
 }

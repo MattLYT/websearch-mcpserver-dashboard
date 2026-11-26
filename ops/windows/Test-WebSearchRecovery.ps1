@@ -1,16 +1,17 @@
 [CmdletBinding()]
 param(
-    [ValidateRange(1, 65535)][int]$Port = 8338,
-    [ValidateRange(10, 120)][int]$TimeoutSeconds = 60
+    [ValidateRange(1, 65535)][int]$Port = 8348,
+    [ValidateRange(10, 120)][int]$TimeoutSeconds = 60,
+    [string]$ConfigPath = (Join-Path $PSScriptRoot '..\..\runtime\config\config.yaml'),
+    [string]$TaskName = 'WebSearchMCPServer-Native-Recovery'
 )
 
 . (Join-Path $PSScriptRoot 'Common.ps1')
 $ErrorActionPreference = 'Stop'
-$stopRequest = Join-Path $script:WebSearchRuntimeRoot 'logs\stop.request'
+$stopRequest = Get-WebSearchStopRequestPath -Port $Port
 if (Test-Path -LiteralPath $stopRequest) { throw 'An explicit stop is pending; recovery was not tested.' }
 if (-not (Test-WebSearchHealth -Port $Port)) { throw 'Start a healthy native instance before testing recovery.' }
-$taskName = 'WebSearchMCPServer-Native-Recovery'
-if ((Get-ScheduledTask -TaskName $taskName).State -ne 'Running') {
+if ((Get-ScheduledTask -TaskName $TaskName).State -ne 'Running') {
     throw 'The native supervisor must be running before testing recovery.'
 }
 $owners = @(Get-WebSearchListeners -Port $Port | Select-Object -ExpandProperty OwningProcess -Unique)
@@ -42,7 +43,7 @@ try {
         if (Test-WebSearchHealth -Port $Port) {
             $current = @(Get-WebSearchListeners -Port $Port | Select-Object -ExpandProperty OwningProcess -Unique)
             if ($current.Count -eq 1 -and $current[0] -ne $oldProcessId) {
-                if ((Get-ScheduledTask -TaskName $taskName).State -ne 'Running') {
+                if ((Get-ScheduledTask -TaskName $TaskName).State -ne 'Running') {
                     throw 'The replacement service is healthy but the supervisor exited.'
                 }
                 $recovered = $true
@@ -67,6 +68,6 @@ finally {
     # A failing regression probe must not leave the user's service offline.
     if (-not $recovered -and -not (Test-Path -LiteralPath $stopRequest) -and
         -not (Test-WebSearchHealth -Port $Port) -and -not (Test-WebSearchPortOpen -Port $Port)) {
-        & (Join-Path $PSScriptRoot 'Start-WebSearch.ps1') -Port $Port -TimeoutSeconds 30 | Out-Null
+        & (Join-Path $PSScriptRoot 'Start-WebSearch.ps1') -ConfigPath $ConfigPath -Port $Port -TaskName $TaskName -TimeoutSeconds 30 | Out-Null
     }
 }

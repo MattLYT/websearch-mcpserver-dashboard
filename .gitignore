@@ -24,6 +24,9 @@ vendor/
 .DS_Store
 
 # Project specific
+.env
+.env.*
+!.env.example
 /test/
 /config.yaml
 /config.test.yaml

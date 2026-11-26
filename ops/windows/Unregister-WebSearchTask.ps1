@@ -2,7 +2,7 @@
 param(
     [string]$TaskName = 'WebSearchMCPServer-Native-Recovery',
     [string]$ConfigPath = (Join-Path $PSScriptRoot '..\..\runtime\config\config.yaml'),
-    [ValidateRange(1, 65535)][int]$Port = 8338
+    [ValidateRange(1, 65535)][int]$Port = 8348
 )
 
 . (Join-Path $PSScriptRoot 'Common.ps1')

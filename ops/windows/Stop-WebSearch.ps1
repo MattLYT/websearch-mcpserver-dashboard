@@ -1,7 +1,7 @@
 [CmdletBinding()]
 param(
     [string]$ConfigPath = (Join-Path $PSScriptRoot '..\..\runtime\config\config.yaml'),
-    [ValidateRange(1, 65535)][int]$Port = 8338,
+    [ValidateRange(1, 65535)][int]$Port = 8348,
     [string]$Version,
     [ValidateRange(5, 120)][int]$TimeoutSeconds = 90,
     [string]$TaskName = 'WebSearchMCPServer-Native-Recovery'
@@ -13,40 +13,46 @@ $binary = Get-WebSearchBinaryPath -Version $Version
 Import-WebSearchUserEnvironment
 $env:WEBSEARCH_CONFIG = $config
 $task = Get-ScheduledTask -TaskName $TaskName -ErrorAction SilentlyContinue
+$supervisorActive = $task -and $task.State -eq 'Running'
+$stopRequest = Get-WebSearchStopRequestPath -Port $Port
 
-if (-not (Test-WebSearchHealth -Port $Port)) {
+$healthy = Test-WebSearchHealth -Port $Port
+if (-not $healthy) {
     if (Test-WebSearchPortOpen -Port $Port) {
         throw "Port $Port accepts TCP but is not reporting WebSearch health; no unrelated process was stopped."
     }
-    if ($task -and $task.State -eq 'Running') {
+    if ($supervisorActive) {
         throw "WebSearch health is unavailable while supervisor '$TaskName' is running; it remains in control for recovery. No process was stopped."
     }
-    Write-Output "No healthy WebSearch service is active on port $Port."
-    return
 }
 
 # The daemon's `stop` command addresses the configured port and does not know
 # which executable owns it. Require the listener to be this project's exact
 # native binary before sending that command; Docker's healthy endpoint is not
 # sufficient evidence of process ownership.
-$listeners = @(Get-WebSearchListeners -Port $Port)
-$ownerIds = @($listeners | Select-Object -ExpandProperty OwningProcess -Unique)
-if ($ownerIds.Count -ne 1 -or $ownerIds[0] -le 0) {
-    throw "The healthy endpoint on port $Port does not have one identifiable listener process; no stop command was sent."
-}
-$owner = Get-CimInstance -ClassName Win32_Process -Filter "ProcessId = $($ownerIds[0])" -ErrorAction SilentlyContinue
-$expectedBinary = [IO.Path]::GetFullPath($binary)
-$actualBinary = if ($owner -and $owner.ExecutablePath) { [IO.Path]::GetFullPath($owner.ExecutablePath) } else { '' }
-if (-not [string]::Equals($actualBinary, $expectedBinary, [StringComparison]::OrdinalIgnoreCase)) {
-    throw "The healthy endpoint on port $Port is not owned by this project's native WebSearch binary; no stop command was sent."
+if ($healthy) {
+    $listeners = @(Get-WebSearchListeners -Port $Port)
+    $ownerIds = @($listeners | Select-Object -ExpandProperty OwningProcess -Unique)
+    if ($ownerIds.Count -ne 1 -or $ownerIds[0] -le 0) {
+        throw "The healthy endpoint on port $Port does not have one identifiable listener process; no stop command was sent."
+    }
+    $owner = Get-CimInstance -ClassName Win32_Process -Filter "ProcessId = $($ownerIds[0])" -ErrorAction SilentlyContinue
+    $expectedBinary = [IO.Path]::GetFullPath($binary)
+    $actualBinary = if ($owner -and $owner.ExecutablePath) { [IO.Path]::GetFullPath($owner.ExecutablePath) } else { '' }
+    if (-not [string]::Equals($actualBinary, $expectedBinary, [StringComparison]::OrdinalIgnoreCase)) {
+        throw "The healthy endpoint on port $Port is not owned by this project's native WebSearch binary; no stop command was sent."
+    }
 }
 
-$stopRequest = Join-Path $script:WebSearchRuntimeRoot 'logs\stop.request'
-$supervisorActive = $task -and $task.State -eq 'Running'
-if ($supervisorActive) {
+if ($task) {
     $stopDirectory = Split-Path -Parent $stopRequest
-    New-Item -ItemType Directory -Path $stopDirectory -Force | Out-Null
+    New-Item -ItemType Directory -Path $stopDirectory -Force -ErrorAction Stop | Out-Null
     [IO.File]::WriteAllText($stopRequest, [DateTime]::UtcNow.ToString('o'), [Text.UTF8Encoding]::new($false))
+}
+
+if (-not $healthy) {
+    Write-Output "No healthy WebSearch service is active on port $Port."
+    return
 }
 
 try {

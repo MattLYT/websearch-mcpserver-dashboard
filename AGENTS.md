@@ -239,7 +239,7 @@ docker build -t websearch-mcpserver .
 
 ## 本机 Windows 原生部署维护约定
 
-此工作树同时是本机 WebSearch 实例的唯一日常维护位置。线上 MCP 入口保持 `http://127.0.0.1:8338/mcp`，控制台保持 `http://127.0.0.1:8338/dashboard/`。
+此工作树同时是本机 WebSearch 实例的唯一日常维护位置。线上 MCP 入口保持 `http://127.0.0.1:8348/mcp`，控制台保持 `http://127.0.0.1:8348/dashboard/`。
 
 - 本机服务使用官方 GitHub Release 的 Windows x86_64 HTTP daemon；`-cli` 与 `-registry` 资产不是该服务。版本和 SHA-256 必须从同一正式 Release 核验。
 - 只通过 `ops/windows/` 的脚本启停、看状态、升级、备份和恢复。运行配置、凭证副本、数据库、抓取产物和日志放在 Git 忽略的 `runtime/`；不要打印或提交任何认证值。
@@ -251,7 +251,7 @@ docker build -t websearch-mcpserver .
 
 ### 运维待办
 
-- 本机实例已于 2026-10-26 迁移至本项目维护的官方 v3.10.2 Windows 原生进程，生产地址保持 `http://127.0.0.1:8338/mcp`；运行配置、凭证副本与数据仅位于被 Git 忽略且受 ACL 保护的 `runtime/`。启停、状态、备份、升级和 Docker 回退入口见 [`docs/local/maintenance.md`](docs/local/maintenance.md)，迁移验收与实际限制见 [`docs/local/acceptance/2026-10-26-windows-native.md`](docs/local/acceptance/2026-10-26-windows-native.md)。
+- 本机实例于 2026-10-26 迁移至 Windows 原生进程，目前使用官方 v3.10.3，生产地址为 `http://127.0.0.1:8348/mcp`；运行配置、凭证副本与数据位于被 Git 忽略且受 ACL 保护的 `runtime/`。启停、状态、备份、升级和 Docker 回退入口见 [`docs/local/maintenance.md`](docs/local/maintenance.md)，迁移验收与实际限制见 [`docs/local/acceptance/2026-10-26-windows-native.md`](docs/local/acceptance/2026-10-26-windows-native.md)。
 - **v3.10.0 下架记录（2026-10-25）：** GitHub Release `v3.10.0` / `v3.10.0-registry` 已删、远端与本地 tags 已删、MCP Registry 经 `registry-status.yml` 置 `deleted`（工作流日志复核：列表余 3.10.1 无 3.10.0）。GHCR 的 `v3.10.0` 镜像 tag 未删（历史版本镜像一律保留，与 3.9.x 同口径）
 - **发布流程教训（2026-10-24）：** `-registry` tag 推送不可重复——MCP Registry 同版本二次 publish 报 400 duplicate（首次已成功发布即占位）。误发版本用 `mcp-publisher status --status deleted`（已建 `.github/workflows/registry-status.yml` 运维工作流，OIDC 认证）下架；重发同版本 tag 必须钉同一 commit（构建可复现，产物 sha256 与 registry 元数据逐一致时可不重 publish）。registry 约束：`status active` 不允许携带 message
 - **发布流程教训（2026-10-25）：** 发版 tag 必须用 annotated tag（`git tag -a vX.Y.Z -m "变更日志"`）——release.yml 的 Release 正文取自 tag message，轻量 tag 会得到空正文（v3.10.1 曾中招，后用 `gh release edit --notes-file` 补救）。版本回收重编时，CHANGELOG 与 Release 日志把被回收版本的内容与修复合并为一个条目交付，不保留已下架版本的独立条目
@@ -264,3 +264,28 @@ docker build -t websearch-mcpserver .
 - [ ] i18n 工具返回内容的真机走查：在 `language: en` 下跑一遍 smartsearch / cleanfetch / pdf_parser / file_search / search_history，确认工具输出里无残留中文（本批只有渲染探针 + 目录审计 + 全量单测）
 - [ ] `mcp` 包的测试语言依赖顺序：`initTestLogger` 里的 `i18n.Configure(i18n.Zh)` 只在部分测试文件调用，`pdf_task_test.go` / `client_attribution_test.go` 等断言中文文案的用例靠「先跑的文件已把语言钉成 zh」才通过；建议加 `TestMain` 统一钉住
 - [ ] 新引擎/新工具真实链路长期回归：验证码页频率、anysearch 匿名档阈值、googlenews 回源失败率、search_history 写入与 FTS 命中率
+
+## Agent skills
+
+### Skill 对比与更新验收
+
+- 本项目后续 Skill 效果评估、版本对比及更新验收统一使用已部署的 NVIDIA SkillEvaluator。复用 `D:/codex/SkillsManager/tools/skillevaluator.py`；执行前读取 [运行约定](D:/codex/SkillsManager/docs/skillevaluator.md)，默认用 `native` 复用本机 Codex 登录，无需新增付费模型 API。
+- 有无 Skill 两组使用相同 MCP 工具、权限、模型、推理档位、任务和验收器，分别使用干净上下文；版本更新保留旧版完整包，比较无 Skill、旧版和候选版。先确认评测入口已接入所需 WebSearch MCP、浏览器或子代理能力，再开始对照。
+- 按实际产物分别报告正确性、任务完成度、引用有效性，以及耗时、Token 和工具调用成本。环境缺失、遥测缺测、污染或条件不等价单列；工具链测试不能代替 Skill 收益对照，官方结果导入成功也不代表任务通过或候选获胜。
+
+### Issue tracker
+
+Issues are tracked in the MattLYT fork on GitHub; pull requests go to upstream. See `docs/agents/issue-tracker.md`.
+
+- 建票/拆票/调研：`-R MattLYT/websearch-mcpserver-dashboard`（fork 上有 push/triage，wayfinder 标签、子票、阻塞边才写得进去）。上游只收 PR，不开工作过程票。
+- 交付：分支推 fork（`git push -u origin <branch>`），PR 显式指上游 `gh pr create -R daidaiJ/websearch-mcpserver --head MattLYT:<branch> --base master`。
+- **跨仓库 PR 合入不会自动关掉 fork 里的票**：合入后手动关闭并在票里留指针 —— `gh issue close -R MattLYT/websearch-mcpserver-dashboard <n>`，再补一条评论 `done in daidaiJ/websearch-mcpserver#NN`（PR 正文反过来用 `MattLYT/websearch-mcpserver-dashboard#n` 做可点击引用）。
+- 不要执行 `gh repo set-default daidaiJ/websearch-mcpserver`：deck 的 preflight 走裸 `gh repo view`，默认仓库一旦指向上游，建票/改票会静默打回上游。
+
+### Triage labels
+
+Use the default triage labels. See `docs/agents/triage-labels.md`.
+
+### Domain docs
+
+This repository uses a single-context layout. See `docs/agents/domain.md`.

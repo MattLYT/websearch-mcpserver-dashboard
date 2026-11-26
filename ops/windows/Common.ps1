@@ -18,6 +18,7 @@ $script:WebSearchCredentialVariables = @(
     'OPENALEX_API_KEY',
     'JINA_API_KEY',
     'MINERU_TOKEN',
+    'GITHUB_TOKEN',
     'HTTP_PROXY',
     'HTTPS_PROXY',
     'ALL_PROXY',
@@ -28,8 +29,8 @@ function Get-WebSearchVersion {
     param([string]$Version)
 
     if ($Version) {
-        if ($Version -notmatch '^v?\d+\.\d+\.\d+$') {
-            throw "Expected a stable semantic version such as 3.10.2; received '$Version'."
+        if ($Version -notmatch '^v?\d+\.\d+\.\d+(?:\+local\.[A-Za-z0-9]+(?:[.-][A-Za-z0-9]+)*)?$') {
+            throw "Expected a release version or a +local build version; received '$Version'."
         }
         if ($Version.StartsWith('v')) { return $Version }
         return "v$Version"
@@ -40,7 +41,7 @@ function Get-WebSearchVersion {
         throw "Missing active version marker: $versionFile"
     }
     $active = (Get-Content -Raw -LiteralPath $versionFile).Trim()
-    if ($active -notmatch '^v\d+\.\d+\.\d+$') {
+    if ($active -notmatch '^v\d+\.\d+\.\d+(?:\+local\.[A-Za-z0-9]+(?:[.-][A-Za-z0-9]+)*)?$') {
         throw "Invalid active version marker: $versionFile"
     }
     return $active
@@ -100,7 +101,7 @@ function Import-WebSearchUserEnvironment {
 }
 
 function Test-WebSearchHealth {
-    param([int]$Port = 8338)
+    param([int]$Port = 8348)
 
     $handler = $null
     $client = $null
@@ -124,13 +125,21 @@ function Test-WebSearchHealth {
 }
 
 function Get-WebSearchListeners {
-    param([int]$Port = 8338)
+    param([int]$Port = 8348)
 
     @(Get-NetTCPConnection -State Listen -LocalPort $Port -ErrorAction SilentlyContinue)
 }
 
+function Get-WebSearchStopRequestPath {
+    param([int]$Port = 8348)
+
+    # Preserve the existing maintenance marker for the default instance.
+    $name = if ($Port -eq 8348) { 'stop.request' } else { "stop-$Port.request" }
+    return Join-Path $script:WebSearchRuntimeRoot "logs\$name"
+}
+
 function Test-WebSearchPortOpen {
-    param([int]$Port = 8338)
+    param([int]$Port = 8348)
 
     $client = $null
     try {
@@ -152,6 +161,6 @@ function Write-WebSearchOperationalLog {
     $logPath = Join-Path $script:WebSearchRuntimeRoot 'logs\recovery.log'
     $logDirectory = Split-Path -Parent $logPath
     New-Item -ItemType Directory -Path $logDirectory -Force | Out-Null
-    $line = "{0:u} {1}{2}" -f [DateTime]::Now, $Message, [Environment]::NewLine
+    $line = "{0:o} {1}{2}" -f [DateTimeOffset]::Now, $Message, [Environment]::NewLine
     [IO.File]::AppendAllText($logPath, $line, [Text.UTF8Encoding]::new($false))
 }

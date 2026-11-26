@@ -98,7 +98,7 @@ def maintenance(name):
 
 
 def auth_status(password, username, token):
-    connection = http.client.HTTPConnection("127.0.0.1", 8338, timeout=5)
+    connection = http.client.HTTPConnection("127.0.0.1", 8348, timeout=5)
     try:
         headers = {"Content-Type": "application/json", "X-Admin-Password": password.encode("utf-8")}
         if username:
