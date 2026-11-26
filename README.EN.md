@@ -64,7 +64,7 @@ Five retrieval tools feed into each other. Saved long search, webpage and PDF bo
 | Response transparency | Failure lists, date and retrieval provenance; request cancellation propagates through every engine with a per-engine soft timeout; oversize search results retain candidate previews and a `result_ref` for complete body delivery through the `cleanfetch` saved-result mode |
 | Academic search | 9 academic engines in parallel, scored by citation count / journal authority / PDF availability / recency; cross-engine DOI dedup |
 | Web fetching | `cleanfetch` with built-in SSRF / DNS-rebinding protection and oversized-file pre-check; fallback to Jina Reader; optional `fetch_mode` reuses hosted MCP fetching |
-| PDF parsing | Local PDFs prefer text extraction; scanned PDFs can fall back to MinerU OCR; remote MinerU returns the ZIP URL with images; when the source exceeds the per-task page limit (default 600), selected pages are cropped locally with qpdf, with configurable auto-batching and a per-call page budget ; bounded MinerU waiting with state and task references for resuming existing jobs |
+| PDF parsing | With a token, local PDFs use whole-document MinerU precise archival, reusing saved pages/tasks; Markdown, images and ZIPs persist beside the PDF. Agents can inspect and reuse existing Markdown. Supports budgeted batches and restart-safe continuation. Remote PDFs retain precise parsing and text fallback. |
 | LLM summarization | Optional OpenAI-compatible API for structured summaries, with streaming progress |
 | System proxy | Once Clash etc. enables the system proxy, overseas engines / Jina Reader use it automatically |
 | Local file search | `file_search` uses the Everything index for millisecond path lookup, with directory allowlists and lexical filtering (requires Everything HTTP Server) |
@@ -149,7 +149,7 @@ The four built-in `mcphub` presets:
 
 ## Local Control Center (optional, off by default)
 
-With `dashboard.enabled: true`, open `http://127.0.0.1:8338/dashboard/` in a local browser. Four pages: overview KPIs and client usage grouping, per-source health and failure composition, request-level call chains (filterable, CSV export), and whitelisted config writes after backup; fully passive observation — failure classes are reported only, calls are never skipped.
+With `dashboard.enabled: true`, open `http://127.0.0.1:8348/dashboard/` in a local browser. Four pages: overview KPIs and client usage grouping, per-source health and failure composition, request-level call chains (filterable, CSV export), and whitelisted config writes after backup; fully passive observation — failure classes are reported only, calls are never skipped.
 
 ![Control center overview](docs/images/dashboard-overview.jpg)
 
@@ -180,3 +180,5 @@ To enable, copy `dashboard.example.yaml` to `dashboard.yaml` next to `config.yam
 ## Related Projects
 
 - [web-researcher](https://github.com/daidaiJ/web-researcher) — companion Qwen Code extension that offloads web research to a sub-agent, keeping the main model's context clean (see [docs/architecture.md](docs/architecture.md))
+
+Evidence interfaces: body status, independent paper-identity checks and read-only original-page blocks from existing PDF packages are described in the [tool guide](docs/search.en.md#cleanfetch--web-content-fetch); long results retain Unicode reference pagination.

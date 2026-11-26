@@ -162,10 +162,20 @@ MCP 客户端通过此端点完成协议握手、工具列表获取和工具调�
 | `smartsearch` | 网络检索 | `query`（必填）、`intent`（可选，LLM 启用时可用）、`time_range`（可选，月；省略/null 为 3，显式 0 不发送时间筛选，负数拒绝；上游粒度不同）、`fetch_top_n`（可选：不传与旧版一致只返回自带内容（服务端默认 0 可配），传 0 只要标题摘要和 URL，传 1-5 获取前 N 条页面原文——API 引擎走快速路径、网页引擎内部抓取，反爬拦截会显式标注） |
 | `academicsearch` | 学术论文检索（arXiv / Crossref / OpenAlex / PubMed / Europe PMC / DBLP / DOAJ 等） | `query`（必填；也可直接传 DOI 或 arXiv id 走单篇精确查询，忽略 `time_range`/`page`，仍遵守已启用来源与指定 `engines`）、`engines`（可选）、`time_range`（可选：`year`/`month`/`week`/`day`）、`page`（可选） |
 | `cleanfetch` | URL 抓取返回 Markdown，或读取已保存正文；始终注册 | `url`/`urls`（抓取，合并去重最多 5 个，需 `cleanfetch.enabled=true`）；或 `result_ref`（引用读取）及 `offset`（默认 0）、`limit`（默认/0 为 4096，上限 8192）；两种模式互斥，分页字段仅用于引用模式 |
-| `pdf_parser` | PDF 解析，支持 MinerU AI 增强（表格/公式/多栏识别） | `path`（新解析必填，本地路径或远程 URL；与 `task_ref` 互斥）、`task_ref`（续查原 MinerU 任务）、`wait_seconds`（0-1800，每任务新解析默认 300，续查默认 0）、`pages`（可选页码范围，如 1-10；单个区间宽度上限 1000 页） — 需配置 `pdf_parser.enabled`，可选 `mineru_token`；省略 pages 时受 `max_pages`（默认 20）约束。请求页码超出单任务上限（默认 600，`mineru_page_limit` 可调）或 MinerU 拒绝原件页数／URL 时，本地裁切所选页再上传（`mineru_page_batch_size` 可开启自动分批，`mineru_page_budget` 控制单次页数预算；分批进度经 MCP progress notification 实时推送）；精准 API 返回含图片 ZIP 地址，轻量 API 单次上限 20 页 |
+| `pdf_parser` | PDF 解析与本地精准归档 | `path`（PDF 路径/URL 或已有本地解析包）、`pages`（原页码）、`task_ref`（续查；与 path/pages/output_dir 互斥）、`wait_seconds`（0–1800）、`output_dir`（可选本地包目录）。本地有 Token 默认整本归档，按每次页预算接续，结果在 PDF 旁同名 `.mineru/`，复用已有页和任务，持久保存 Markdown、图片及原始 ZIP。远程或无 Token 文本提取仍默认前 20 页。 |
 | `file_search` | 本地文件快速检索（Everything 索引，只读，Windows 专属） | `query`（必填，Everything 语法）、`folder`（可选目录限定，接受 Git Bash `/d/code/ai` 风格）、`match_case`/`whole_word`/`match_regex`/`match_diacritics`（可选原生过滤）、`max_results`（默认 10，硬上限 20）、`page`（页码，默认 1）、`sort`/`descending`、`exclude`（可选 NOT 排除项）、`min_alignment`（可选，覆盖服务端对齐阈值）、`time_format`（`datetime`/`iso`/`filetime`） — 无 enabled 开关：首个 MCP 客户端接入时探测 `everything.url`，通过即注册，探测不过不暴露；仅 Windows，Linux 发行版不建议启用（除非 WSL 指向 Windows 宿主）；`everything.roots` 白名单强制限定检索范围，二次过滤（对齐重排/噪声降权/阈值）防止弱匹配打爆上下文 |
 
+
+本地精准归档会上传所选页面，关闭 OCR 回退不禁止精准上传。解析包不随临时 `result_ref` 过期，再次传 PDF/包路径可取得新读取引用；包目录不可写时在上传前报错。Agent 可先抽查并复用旧 Markdown，无需调用解析器。
 #### 响应行为
+
+`cleanfetch` 的结构化结果分别提供 `body.status`（`available` / `empty` / `unavailable` / `unknown`）与稳定 `reason`、来源及 `paper` 身份。`available` 只表示提取正文可用，不保证相关、真实或足够回答；标题和已验证导航空壳不算正文，有效短正文保留。传 `expected_paper`（DOI 或 arXiv，可含版本）可独立核对正文，未传时不声明指定论文匹配。精确学术查询的 `results[].paper` 区分请求/元数据/正文身份，`matched` / `mismatch` / `unverified` 不互相继承；PDF 候选不等于实际 PDF，响应类型无法观察时为 `unknown`。
+
+学术结果的 `oa_completion` 另行报告 `not_configured`、`candidate_present`、`no_confirmed_doi`、`identity_unverified`、`completed`、`no_pdf_found` 或 `failed`，每个已确认 DOI 最多一次已有 OA 补全，不把补全失败推断为付费墙。
+
+保存引用续读的 `metadata` 保留这些事实；旧引用没有元数据时为 `unknown`。`offset`、`next_offset` 和 `eof` 只描述本次返回的 Unicode 正文范围，元数据不占正文偏移，文件末尾不表示 Agent 已读完或问题已回答。
+
+**只读原页与块**：`pdf_parser(path, read_blocks=true, pages="4,5")` 仅读取包内登记的已完成批次，优先 `work.json`，支持尚未整包完成的记录；不上传、不续传、不新解析。不能同时传 `task_ref` 或 `output_dir`。`page_idx` 按批次 `pages` 映射为原 PDF 的 1-based 页，印刷页未知时不猜测。结果包含包/块版本身份、批次与顺序、原始文本/表体和已有注释；缺失或不支持的侧车明确降级为已有 Markdown，非法路径直接拒绝。`selected_pages` / `remaining_pages` 描述本次选择，`requested_pages` / `covered_pages` 描述包历史，`total_pages` / `whole_document_complete` 描述整本覆盖，不表示已读。长结果使用 `result_ref` 和 `cleanfetch` 分页；块引用只适用于该包版本。图片路径与图注不代表读取了图像，几何位置未知时不提供精确 bbox。
 
 `pdf_parser.path` 的本地路径须对服务进程可见：Docker 只能读取容器内或已挂载路径，不能直接复用 `file_search` 返回的宿主盘符路径。响应标明实际 PDF 解析器；MinerU 远程开关与 Token 生效时，支持 `.pdf` 和严格的 `arxiv.org/pdf/<编号>` 入口。文本提取沿用上游 go-webfetch，结果可能有词粘连、乱码或排版缺失；按任务检查可读性，缺失内容影响结论时改用公开 HTML、其他提取工具或 MinerU。
 

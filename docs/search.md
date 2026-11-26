@@ -342,6 +342,7 @@ mcp_hub:
 |------|------|------|------|
 | `query` | string | ❌ | 历史检索关键词（FTS5 匹配查询与结果标题/摘要）；省略或空 = 返回最近历史（按时间倒序） |
 | `limit` | int | ❌ | 返回条数上限（默认 10，硬上限 50） |
+| `expected_paper` | string | 否 | 预期 DOI / arXiv 标识，独立核对取得正文的身份 |
 | `offset` | int | ❌ | 翻页偏移量（默认 0） |
 
 数据只落本地 SQLite（`search_history.storage_path`，默认 exe 同目录 `history/search-history.db`），不出网、不含密钥；保留期 `search_history.retention_days` 默认 30 天，过期每小时清理。正文快照是截断摘要，完整正文请对对应 URL 用 `cleanfetch` 重取。
@@ -389,22 +390,34 @@ URL 抓取需配置 `cleanfetch.enabled: true`；引用读取不受此开关限�
 
 **适用边界**：抓取已知 URL 的正文；发现新来源请先用 `smartsearch`（本工具不做检索）。
 
+`cleanfetch` 的结构化结果分别提供 `body.status`（`available` / `empty` / `unavailable` / `unknown`）与稳定 `reason`、来源及 `paper` 身份。`available` 只表示提取正文可用，不保证相关、真实或足够回答；标题和已验证导航空壳不算正文，有效短正文保留。传 `expected_paper`（DOI 或 arXiv，可含版本，仅 URL 模式；引用续读沿用保存身份）可独立核对正文，未传时不声明指定论文匹配。精确学术查询的 `results[].paper` 区分请求/元数据/正文身份，`matched` / `mismatch` / `unverified` 不互相继承；PDF 候选不等于实际 PDF，响应类型无法观察时为 `unknown`。
+
+学术结果的 `oa_completion` 另行报告 `not_configured`、`candidate_present`、`no_confirmed_doi`、`identity_unverified`、`completed`、`no_pdf_found` 或 `failed`，每个已确认 DOI 最多一次已有 OA 补全，不把补全失败推断为付费墙。
+
+保存引用续读的 `metadata` 保留这些事实；旧引用没有元数据时为 `unknown`。`offset`、`next_offset` 和 `eof` 只描述本次返回的 Unicode 正文范围，元数据不占正文偏移，文件末尾不表示 Agent 已读完或问题已回答。
+
 ### `pdf_parser` — PDF 解析
+
+**本地精准归档**：配置 MinerU Token 后，本地 PDF 直接走标准上传接口，识别表格、公式与多栏版式。省略 `pages` 时目标为整本，每次新增解析量受 `mineru_page_budget` 约束；已完成页及已提交任务会复用。结果长期保存在 PDF 旁的 `<文件名>.mineru/`，包含 Markdown、图片、原始 ZIP 和来源/页码/任务记录。再次传原 PDF 或包目录可接续或重新读取。可用 `output_dir` 显式指定可写的解析包目录；默认目录不可写时在上传前报错。该参数不能与 `task_ref` 或作为 `path` 的解析包目录混用。PDF 更新后，新结果成功保存再替换登记的自动生成文件，额外放入的用户资料保留。Agent 先抽查已有 Markdown，够用就复用；少量查阅可使用宿主阅读。本地精准归档不会静默降级成普通文本提取。
 
 | 参数 | 类型 | 必填 | 说明 |
 |------|------|------|------|
-| `path` | string | 新任务必填 | 本地 PDF 文件路径或远程 http(s) URL（学术结果的 `pdf_url` 可直接传入）；与 `task_ref` 互斥 |
-| `pages` | string | ❌ | 页码范围（1-based），如 `1-10`、`1,3,5-7`；非法格式报参数错误，显式页数超过 `max_pages` 或单个区间宽度超过 1000 页时报错并要求拆分 |
-| `task_ref` | string | ❌ | 查询/取回已有 MinerU 任务：`standard:<task_id>`、`batch:<batch_id>` 或 `agent:<task_id>`。省略 `path/pages`，保留原任务选页 |
+| `path` | string | 新任务必填 | 服务可见的本地 PDF、已有解析包目录或远程 PDF URL；查询 `task_ref` 时省略 |
+| `pages` | string | ❌ | 原页码，如 `1-10`、`1,3,5-7`。本地精准归档省略时目标为整本；远程/文本提取仍受 `max_pages` 约束；单个显式区间宽度上限 1000 页 |
+| `task_ref` | string | ❌ | 查询/取回已有 MinerU 任务：`standard:<task_id>`、`batch:<batch_id>` 或 `agent:<task_id>`。省略 `path/pages/output_dir`，保留原任务选页 |
 | `wait_seconds` | integer | ❌ | 0-1800 秒，每个 MinerU 任务的等待上限；新任务默认 300，续查默认 0（只查一次） |
+| `output_dir` | string | ❌ | 显式指定本地解析包目录，默认 PDF 旁同名 `.mineru/`；与 `task_ref` 或作为 `path` 的包目录互斥 |
+| `read_blocks` | bool | 否 | 只读既有解析包原页与文本/表格块，默认 false |
+
+**只读原页与块**：`pdf_parser(path, read_blocks=true, pages="4,5")` 仅读取包内登记的已完成批次，优先 `work.json`，支持尚未整包完成的记录；不上传、不续传、不新解析。不能同时传 `task_ref` 或 `output_dir`。`page_idx` 按批次 `pages` 映射为原 PDF 的 1-based 页，印刷页未知时不猜测。结果包含包/块版本身份、批次与顺序、原始文本/表体和已有注释；缺失或不支持的侧车明确降级为已有 Markdown，非法路径直接拒绝。`selected_pages` / `remaining_pages` 描述本次选择，`requested_pages` / `covered_pages` 描述包历史，`total_pages` / `whole_document_complete` 描述整本覆盖，不表示已读。长结果使用 `result_ref` 和 `cleanfetch` 分页；块引用只适用于该包版本。图片路径与图注不代表读取了图像，几何位置未知时不提供精确 bbox。
 
 需配置 `pdf_parser.enabled: true`。大文档自动存储到临时文件。远程 URL 走与 `cleanfetch` 相同的 SSRF 预检和 HEAD 预检（含重定向逐跳复查），不会被拼成 `file://`。
 
 **MinerU 等待与续查**：轮询间隔从 2 秒逐步拉长，最多 30 秒；有 progress token 时推送状态与已知页进度。等待上限耗尽只表示本次停止等待，不代表 MinerU 失败。文本回退同时保留最后状态及 `task_ref`；需要精准结果时调用 `{"task_ref":"standard:<返回的任务ID>"}`，仍处理中则返回状态而非正文，完成后取回原任务结果，不重新提交 PDF。可明确设置 `wait_seconds:900` 延长等待。上传批次的续查只返回该批，页码沿用裁切后的编号；其他批次仍按原文页码另行请求。未提供页进度时不推算总页数。
 
-省略 `pages` 时请求前 `pdf_parser.max_pages`（默认 20）页。PDF 文本提取会报告已知总页数和截断情况；MinerU 不保证返回原文件总页数。远程 MinerU 精准 API 优先使用 `page_ranges`（单任务页数上限默认 600，对齐 MinerU 官方限制，可用 `pdf_parser.mineru_page_limit` 调整）；MinerU 对原件页数超限或源 URL 被拒会直接拒绝任务，此时服务下载原件，用 qpdf 裁出所需页面并上传子 PDF；主动请求超出单任务上限的页码（需调大 `pdf_parser.max_pages`，默认 20 会先拦下超宽请求）同样走该路径（原件下载上限 200MB，子文件仍须符合 MinerU 的 200MB / 600 页限制）。`pdf_parser.mineru_page_batch_size`（10-200，0=不分批）开启后超出单任务上限的页码会切成多批串行提交，累计页数受 `pdf_parser.mineru_page_budget` 预算约束，预算耗尽返回已解析部分并提示续读页码。分批全程经 MCP progress notification 推送逐批进度（下载原件、每批开始/完成），agent 无需整批盲等。结果会说明原页数与重新编号，并给出完整 ZIP 地址；Markdown 中的 `images/` 相对路径须与 ZIP 中图片一起使用。扫描件 OCR 的 Agent 轻量 API 会先裁出所需页面再上传，单次最多 20 页且子文件最多 10MB；它只提供 Markdown，不能保证相对图片资源可取回。独立运行二进制需安装 qpdf，项目 Docker 镜像已包含。
+远程 PDF 或无 Token 的本地文本提取省略 `pages` 时，请求前 `pdf_parser.max_pages`（默认 20）页。PDF 文本提取会报告已知总页数和截断情况；MinerU 不保证返回原文件总页数。远程 MinerU 精准 API 优先使用 `page_ranges`（单任务页数上限默认 600，对齐 MinerU 官方限制，可用 `pdf_parser.mineru_page_limit` 调整）；MinerU 对原件页数超限或源 URL 被拒会直接拒绝任务，此时服务下载原件，用 qpdf 裁出所需页面并上传子 PDF；主动请求超出单任务上限的页码（需调大 `pdf_parser.max_pages`，默认 20 会先拦下超宽请求）同样走该路径（原件下载上限 200MB，子文件仍须符合 MinerU 的 200MB / 600 页限制）。`pdf_parser.mineru_page_batch_size`（10-200，0=不分批）开启后超出单任务上限的页码会切成多批串行提交，累计页数受 `pdf_parser.mineru_page_budget` 预算约束，预算耗尽返回已解析部分并提示续读页码。分批全程经 MCP progress notification 推送逐批进度（下载原件、每批开始/完成），agent 无需整批盲等。结果会说明原页数与重新编号，并给出完整 ZIP 地址；Markdown 中的 `images/` 相对路径须与 ZIP 中图片一起使用。扫描件 OCR 的 Agent 轻量 API 会先裁出所需页面再上传，单次最多 20 页且子文件最多 10MB；它只提供 Markdown，不能保证相对图片资源可取回。独立运行二进制需安装 qpdf，项目 Docker 镜像已包含。
 
-**解析策略**：本地 PDF 优先用 PDF 库（ledongthuc/pdf）提取文本；无文本层时若开启 `mineru_ocr` 再回退 MinerU OCR。
+**解析策略**：本地 PDF 有 Token 时采用精准归档；没有 Token 时先提取文本，无文本层且开启 `mineru_ocr` 时回退轻量 OCR。关闭 `mineru_ocr` 不会禁止有 Token 的精准上传。
 - `mineru_ocr: true`：扫描件 / 图片型 PDF 的 OCR 回退（Agent 轻量 API，≤10MB、单次最多 20 页）
 - `mineru_token`：远程 URL 精准解析 API（≤200MB/600页）；也可与 OCR 回退共用
 - 获取 Token：https://mineru.net/apiManage

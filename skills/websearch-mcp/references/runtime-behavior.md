@@ -1,27 +1,30 @@
-# 参数、实现与 Docker 行为
+# 参数与运行行为
 
-目录：版本基线 → 搜索参数 → 学术参数 → 正文/PDF → Docker 文件 → 缓存 → 源码依据。
+目录：版本基线 → 搜索参数 → 学术参数 → 正文/PDF → 本地文件与 Docker → 缓存 → 源码依据。
 
 ## 版本基线
 
-本页以 v3.7.0 为基线，并包含本分支正文/PDF 与时间缓存修复；其他部署可能尚无这些修复。项目参数及来源开关按当前工具 schema 和能力资源确认。部署配置、可用工具、来源与额度可能不同，升级后核验受影响项。
+本页包含 2026-11-14 本地 PDF 精准归档更新；不同部署先核对当前 schema。本机为 Windows 原生服务，入口仍是 `http://127.0.0.1:8348/mcp`；其他部署以当前 schema、能力资源及实际文件可见性为准。
 
-优先发现当前工具与 schema。本分支 `cleanfetch` 始终注册，URL 抓取需 cleanfetch.enabled=true，引用读取不受此开关限制；其他工具按实际条件注册；`smartsearch.intent` 只有服务端 LLM 配置完整时才出现。不要向未暴露该参数的工具传入它。常规调用不需要重新检查 Docker 或读取全部配置。
+优先发现当前工具与 schema。`cleanfetch` 始终注册，URL 抓取需 cleanfetch.enabled=true，引用读取不受此开关限制；其他工具按实际条件注册；`smartsearch.intent` 只有服务端 LLM 配置完整时才出现。能力资源的概述不代替参数 schema；常规调用不需要读取全部配置或重复探测部署。
 
-v3.7.0 新增的 `file_search` 依 Everything 探测注册，只有探测成功时才暴露。宿主支持 Resources 时，可按需读取 `search://capabilities` 和 `search://health`；它们只读、不占工具槽位，可被配置关闭。
+`file_search` 依 Everything 探测注册，只有探测成功时才暴露。宿主支持 Resources 时，可按需读取 `search://capabilities` 和 `search://health`；它们只读、不占工具槽位，可被配置关闭。能力资源中的来源开关表示配置状态，冷却清单为空也不证明各来源联网成功。
+
+本机此次暴露 `smartsearch`、`academicsearch`、`cleanfetch`、`pdf_parser`、`file_search`，支持 `project`、`result_ref` 和 `task_ref`；缓存开启、LLM 摘要关闭，故没有 `intent`。可选的试验工具 `search_history` 此次未暴露，不把它当作必备步骤；其他部署出现时先读其 schema，用于寻找既往查询线索，历史记录仍需按时效要求核实来源。
 
 ## smartsearch：搜索、排序与补抓
 
 - `query` 必填；`time_range` 是月数整数；`fetch_top_n` 可省略或为 0–5。省略后使用服务端默认，当前缺省为 0。工具没有选择网页引擎、分页、按域名过滤的独立参数；不要臆造 `engines/page/domains`。
+- `site:` 等查询操作符由上游解释，不能当作输出域名硬过滤；限定来源时按最终 URL、发布者与原文检查结果。方法见[查询构造与有目的的改写](retrieval-workflows.md#查询构造与有目的的改写)。
 - 真实流程：可选缓存 → 配置的主搜索 → 失败时 Bing → 过滤/融合/重排 → 前 N 项补抓 → 可选 LLM 摘要 → Markdown。部分 hybrid 引擎失败可能只写服务端日志；有结果不证明所有引擎都成功。
 - 模式、结果数与评分由部署配置决定；排名是启发式相关性及多样性排序，不等于事实可信度。
-- **时间范围**：本分支省略或 null 为 3 个月，显式 `0` 不发送时间筛选，负数拒绝；正月数按月×30换算天数，仅支持时间接口的 provider 接收。上游 v3.7.0 仍把 0 改成 3 月。Tavily 将 1–30 天映射到 day/week/month，超过 30 天统一映射 year；百度、豆包也使用离散枚举，Bing 回退及部分网页引擎无时间参数。省略筛选不保证上游没有隐藏默认或每条结果都有准确日期，历史资料仍核验原页日期。
+- **时间范围**：省略或 null 为 3 个月，显式 `0` 不发送时间筛选，负数拒绝；正月数按月×30换算天数，仅支持时间接口的 provider 接收。Tavily 将 1–30 天映射到 day/week/month，超过 30 天统一映射 year；百度、豆包也使用离散枚举，Bing 回退及部分网页引擎无时间参数。省略筛选不保证上游没有隐藏默认或每条结果都有准确日期，历史资料仍核验原页日期。
 - `fetch_top_n` 对最终列表前 N 项操作，不因某项失败或跳过而补足 N 篇。已有 `Content` 去空白后达到 **1,000 字节**即跳过抓取；这不是全文完整性检查。
 - Tavily 默认请求 raw_content，Exa 默认请求 text，独立于本次 `fetch_top_n`。设 0 仅关闭额外补抓，不清空供应商正文；无须重复读取已有足够内容。
-- 自动补抓与 `cleanfetch` 共用 WebFetch 和长文本输出机制，但自动补抓不走 Jina。未已有上层 deadline 时补抓阶段设置 15 秒预算；超时取消可能保留原摘要，不能只靠没有警告判断全文成功。
+- 自动补抓与 `cleanfetch` 共用 GitHub 站点特判、WebFetch 和长文本输出机制；自动补抓不走 `cleanfetch` 的远端抓取链或 Jina。未已有上层 deadline 时补抓阶段设置 15 秒预算；超时取消可能保留原摘要，不能只靠没有警告判断全文成功。
 - `intent` 若存在，控制服务端摘要目的而非强制来源过滤。摘要是二次生成内容；精确引述仍需要原始段落。
 
-v3.6.2 起的结果消费：
+结果消费：
 
 - 头部 `retrieved_at` 是检索时刻，缓存命中可含 `cache_age_seconds`；不是来源发表日期。日期来源 `structured/snippet/undated` 必须区别，snippet 仅定位，关键日期、金额、版本读原页核实。
 - 尾部失败清单说明 timeout/rate_limit/challenge/off_topic 等，结果≤3 条时可附 `filter_diagnostics` 与阈值放宽提示。低条数不证明没有资料。`off_topic_guard=shadow` 默认只标疑似整桶、不丢弃；不能把 shadow 命中当过滤完成。
@@ -44,26 +47,40 @@ OpenAlex 匿名查询可能耗尽共享出口 IP 的每日预算而返回 429；
 
 `cleanfetch` 支持互斥的 URL 和引用读取模式：URL 模式传 `url`/`urls`，引用模式只传 `result_ref` 及可选 `offset`/`limit`。URL 模式不能传分页字段，引用模式不能传 URL。示例采用第一条放 `url`、余下放 `urls`；handler 合并、去空白、去重后最多 5 项，超限报错而不是自动分批。批量结果按输入顺序分节，单条甚至全部失败都可能以正常工具响应返回，逐条检查 `抓取失败`。
 
-三条抓取路径共享 URL 安全预检、HEAD 大小预检及 WebFetch：
+抓取入口的路线有区别；远程 URL 先过安全检查，GitHub 站点特判成功时直接返回 API 内容，其余进入各自分支：
 
 | 入口 | 底层路线 |
 |---|---|
-| smartsearch 补抓 | `Fetch`，失败标注在搜索条目；不走 Jina。 |
-| cleanfetch | `Fetch`，空正文、仅标题或标准 skip 导航视为失败；符合回退条件且 Jina 已配置时转正文模式。404/410、安全拦截与取消不回退；恢复后仍检查正文。 |
-| pdf_parser | 远程先尝试已启用的 MinerU 精准分支，否则限额下载后本地提取；本地直接传页码/页数上限。不走 Jina 回退，响应标明实际解析器。 |
+| smartsearch 补抓 | GitHub 特判 → HEAD 预检 → WebFetch；失败标注在搜索条目，不走远端抓取链或 Jina。 |
+| cleanfetch | GitHub 特判 → HEAD 预检 → 按 `mcp_hub.fetch_mode` 编排远端与本地抓取。远端可含 TinyFish、Keenable 和 MCP 托管抓取；本地是 WebFetch → 符合条件时 Jina。匹配 `.pdf` 的 URL 走本地解析分支。 |
+| pdf_parser | 远程先尝试已启用的 MinerU 精准分支，否则限额下载后本地提取；本地有 Token 时走精准归档，无 Token 时沿用文本提取。不走 Jina 回退，响应标明实际解析器。 |
 
-WebFetch 按实际 Content-Type 处理 HTML、文本、Markdown、JSON、PDF；不是带 `PDF` 字段或调用 `pdf_parser` 就一定返回 PDF。GitHub blob 链接在底层转换为 raw 链接。
+WebFetch 按实际 Content-Type 处理 HTML、文本、Markdown、JSON、PDF；不是带 `PDF` 字段或调用 `pdf_parser` 就一定返回 PDF。`cleanfetch` 和搜索补抓的 GitHub 仓库/blob 特判优先走 REST API，blob 通过 contents API 取原文；失败才回常规抓取。直接使用实际 GitHub URL，无需手工改写为 raw CDN 地址。
+
+远端抓取是否启用、先后顺序和额度由部署决定，不是工具参数。远端非空文本仍可能只有标题或提示页；本地正文检查和 Jina 恢复也不保证完整性。404/410、安全拦截与取消不能靠重复调用恢复；本地这些错误不走 Jina。按实际正文判断是否够用，收到宿主安全拒绝时按该拒绝处理。
 
 PDF 细节：
 
-- `pages` 如 `1-3`、`1,3,5-7`，去重升序，1-based 文件页序。省略时 pdf_parser 默认前 20 页；显式请求页数超过配置上限报错，需要分批。底层过滤越界页，全越界报错。
+- `pages` 如 `1-3`、`1,3,5-7`，去重升序，1-based 文件页序。本地有 Token 的精准归档省略时目标为整本；远程 PDF 和无 Token 的本地文本提取省略时仍默认前 20 页，显式请求受配置上限约束。
 - `cleanfetch`/自动补抓的普通远程 PDF 路径没有传入这个 20 页限制，锁定依赖的缺省上限是 200 页；不要用它们代替受控页码阅读或宣称全文覆盖。
 - 远程 MinerU 优先分支同时要求 token、remote 开关，以及 URL path 以 `.pdf` 结尾（忽略大小写、query/fragment），或严格的 `arxiv.org/pdf/<论文编号及可选版本>`。其他无扩展名链接不自动视为精准 API 入口；不要为了切解析器擅自改 URL。`PDF 解析器` 提示区分 `pdf-lib`、`mineru-remote` 等实际路径；配置了 token 不等于本次用了 MinerU。
 - v3.6.1 起，远程 MinerU 精准 API 的 `mineru_page_limit` 默认 600；不再用“第 201 页必裁切”判断。原件超页或远程 URL 被拒时下载（上限 200MB）、qpdf 裁出所选页并签名上传。`mineru_page_batch_size` 支持 10–200，0 或 1–9 不分批；`mineru_page_budget` 默认等于单任务页限。它们是服务端配置，不是工具参数，`max_pages` 也继续约束本次请求。
 - 裁切批次串行上传；客户端提供 progress token 时经 MCP progress 推送进度，未请求时只返回最终结果。预算耗尽可返回已解析内容和续读页码。看实际页数、原页序和重新编号后继续，进度不等于收到正文。裁切或上传批次失败后可尝试受限文本回退，成功时明确标注 MinerU 失败与实际解析器；回退也失败则返回错误，不能以已成功页数宣称正文已交付。精准结果的 `images/` 从对应完整 ZIP 读取。轻量 OCR 仍最多 20 页/10MB、仅 Markdown，图片路径可能无法取回。镜像包含 qpdf。
-- 本地 PDF 先用上游 go-webfetch 抽文本；可能有词粘连、乱码、漏字或整页未提取。按任务检查可读性，少量空格或脚注问题不必反复解析；缺失内容影响结论时改用公开 HTML 或宿主的其他阅读工具，确需 MinerU 上传时遵守文档隐私与既有权限。只有无文本类错误且 OCR 开关启用才转 MinerU 上传解析。非空劣质文本不自动触发 OCR。调用参数不能强制 OCR 或指定解析器。
+- 本地有 MinerU Token 时，`pdf_parser` 走精准归档，独立于远程开关和 OCR 回退开关；该分支不会以普通文本提取冒充精准结果。没有 Token 的部署沿用本地文本提取及可选 OCR 回退。少量查阅可直接用已有 Markdown 或宿主离线阅读，避免不必要的上传。
 - 普通远程 PDF 下载遵循服务抓取代理配置，同时执行 URL 与目标地址安全校验、重定向检查及下载大小限制；代理、额度和超时仍由部署配置决定，不是工具参数。
 - 普通远程 WebFetch 输出超过 100 行或底层 100,000 字节阈值会落盘；它是返回方式切换，不是全文截断。Jina、MinerU 和直接本地 PDF 分支不保证使用相同落盘阈值。
+
+### 本地精准归档
+
+先按任务定位并抽查已有 Markdown 或解析包；抽查够用就复用，抽查不等于逐页验证。确需完整阅读或归档且已有资料不够时，调用 `pdf_parser(path=<本地PDF>)`，省略 `pages` 以整本为目标；显式 `pages` 仅处理所选原页码。
+
+- 默认包目录为 PDF 旁的同名 `.mineru/`。保存 Markdown、图片等配套资源、各批原始 ZIP、来源指纹与原页码覆盖记录；无需每次下载 ZIP 才能看图片。
+- 服务优先复用自己记录且对应当前 PDF 的结果；只提交缺失页。返回 `mineru-local`、实际保存页码、总页数和缺页提示，不能仅凭 `full.md` 文件名判断整本已完成。
+- 按 `mineru_page_batch_size`/`mineru_page_budget` 分批；本地批大小为 0 时以单任务页限分批。当前任务中有缺页就再次传原 PDF 或包目录接续。等待中的批次先按返回的 `task_ref` 续查，已提交任务和已完成页不重传。遇到额度不足或明确失败，保留包路径与引用并报告；结束对话后下次也可从包目录接续。
+- 包目录不可写会在上传前报错。由用户指定可写位置后，才传 `output_dir`（精确的包目录）；不自动改存服务目录。用包目录作为 `path` 或用 `task_ref` 时省略 `output_dir`。
+- PDF 内容更新后，新结果成功保存才替换原包中的自动生成文件；额外放入的笔记等资料保留。服务不保留自动结果的长期历史版本，别把个人批注直接写进自动生成的文件。
+- `result_ref` 是临时读取引用；包本身长期保留。引用过期或服务重启后，重新传原 PDF/包目录获得新引用，再用 `cleanfetch` 分段读，不重新解析。
+- 精准归档会把所选页面上传 MinerU；`mineru_ocr: false` 不禁止该上传。未获授权上传的私密资料使用宿主离线阅读。
 
 ### MinerU 等待与原任务续查
 
@@ -72,7 +89,7 @@ PDF 细节：
 - `wait_seconds` 为每个 MinerU 任务的轮询上限，0-1800 秒。新解析默认 300 秒，可按需求设 900；不会增加页预算。轮询间隔从 2 秒逐步拉长至最多 30 秒，progress token 可接收状态与已知页进度。
 - 额度剩余不保证解析时长。等待结束保留最后状态与 `task_ref`，远程任务仍可能继续；文本回退只代表本次提供了另一个解析器的文本。
 - 需要精准结果时调用 `{"task_ref":"standard:<工具实际返回的ID>"}`；上传任务使用返回的 `batch:` 引用，轻量 OCR 使用 `agent:`。只传引用与可用项目标签，省略 `path/pages`，默认只查一次。任务完成后取回原结果，不提交新任务；服务重启后也可用保留的引用查询（仍需有效认证与上游任务留存）。
-- 仍处理中时不要紧密循环：可用一次有界等待（如 `wait_seconds:60`）续查；再次未完成则保留引用、说明尚缺的证据并结束本轮，不自动重新提交或无限轮询。状态返回不等于正文。
+- 仍处理中时用有界等待（如 `wait_seconds:60`）续查，避免紧密循环。已授权的本地整本归档在当前任务中继续等待或补页，直到完成或遇到额度不足、明确失败等阻碍；远程阅读按当前证据需求决定是否继续。状态返回不等于正文，也不触发重新提交。
 - 续查沿用原任务的选页，不能改变页码。上传引用只对应那一批裁切 PDF，页码从 1 重新编号，不代表其他批次已完成；按原文页码另行读取缺失批次。新页码会创建新解析任务，应按证据需求决定。
 
 参考 [MinerU 官方 Skill](https://github.com/opendatalab/MinerU-Ecosystem/blob/main/skills/SKILL.md) 及其 [status 实现](https://github.com/opendatalab/MinerU-Ecosystem/blob/main/cli/mineru-open-api/cmd/status.go)：区分提交、等待和查询原任务。官方 Skill 的等待说明与 CLI 的缺省值有差异，以当前 MCP schema 和实际返回为准。
@@ -89,13 +106,17 @@ PDF 细节：
 
 Everything 的版本、索引磁盘、地址和鉴权以当前部署为准；不假设全盘已索引或白名单为空。检索只返回路径与元数据，不改变正文读取权限或自动上传本地资料。Skill 不隐含授权安装插件、开放网络或下载；1.4/1.5 配置机制不同，见上游接入指导。
 
-## Docker：从文件路径取得实际证据
+## 文件可见性：原生与 Docker
+
+本机原生服务与当前宿主使用同一 Windows 文件系统。已授权的具体文件对服务账号可读时，可将 `file_search` 返回的绝对路径直接交给 `pdf_parser`，例如 `{"path":"D:\\Research\\selected.pdf","pages":"1-3"}`；也可用宿主离线 PDF 阅读工具。路径不可读时检查文件是否存在、运行位置及权限，不先执行 Docker 命令。此示例省略了按 Skill 规则添加的项目标签。
+
+本地 PDF 配置了 MinerU Token 时会直接进入精准上传归档，OCR 回退关闭也不改变这条路线。私密文件先确认允许的处理方式；只需少量内容或不允许上传时用宿主离线阅读。
 
 `pdf_parser.path` 的本地路径必须对服务进程可见。Docker 返回的文件路径属于容器；例如 `/data/fetchdata` 可能位于 `/data` 卷内，不能假设宿主存在同名目录或已挂载文档。`file_search` 返回的是索引宿主路径。先确认本次部署和文件在宿主、服务中的实际可见路径；宿主本地 PDF 优先使用已有宿主阅读能力。路径失败时先检查服务所在位置，不因中文、空格或 `&` 猜测编码问题、反复重命名。
 
 ### 用户选定的本地 PDF
 
-只有本次任务已授权复制所选文件且确需容器解析时，才采用单文件临时复制。私密 PDF 调用前确认 `pdf_parser.mineru_ocr` 的上传回退关闭；无法确认时用宿主离线工具，不能靠 `pages` 参数关闭 OCR。不要自动挂载整盘或上传私密 PDF。
+只有本次任务已授权复制所选文件且确需容器解析时，才采用单文件临时复制。私密 PDF 调用前确认服务的精准上传和 OCR 回退均不会违反处理要求；无法确认时用宿主离线工具，不能靠 `pages` 或关闭 OCR 禁止精准上传。不要自动挂载整盘或上传私密 PDF。
 
 下面的 PowerShell 示例只准备一个已选定文件，容器名与源文件须替换为已确认值；检查失败时停止解析并清理本次临时文件：
 
@@ -130,11 +151,13 @@ if ($LASTEXITCODE -ne 0) { throw '临时文件清理失败，需完成清理' }
 
 ### 服务返回的正文文件
 
-本分支搜索、网页/PDF 落盘返回 `result_ref`。将引用原样传给当前发现的 `cleanfetch.result_ref`，从 `offset:0` 开始；读取 `content`，按 `next_offset` 续读到所需范围或 `eof:true`。偏移计 Unicode 码点，默认/0 页长 4096，上限 8192；JSON text 与 structured content 内容一致。保留来源 URL 与正文的关系；引用是凭据，不作为公开来源链接或永久引用。
+搜索、网页/PDF 落盘返回 `result_ref`。将引用原样传给当前发现的 `cleanfetch.result_ref`，从 `offset:0` 开始；读取 `content`，按 `next_offset` 续读到所需范围或 `eof:true`。偏移计 Unicode 码点，默认/0 页长 4096，上限 8192；JSON text 与 structured content 内容一致。保留来源 URL 与正文的关系；引用是凭据，不作为公开来源链接或永久引用。
 
 引用跨 MCP 会话有效，`project` 仅统计标签，鉴权沿用服务端认证。只接受服务生成文件的引用，不接受路径或 URL。搜索引用最多 7 天，普通抓取按 `cleanfetch.file_ttl`（默认 24 小时），以返回过期时间为准。重启、过期、清理或检测到文件身份/大小/修改时间变化时返回 `result_unavailable`，重新调用原工具获取新引用；与 MinerU 的 `task_ref` 不同。结果目录由可信宿主维护，校验不对抗已有文件写权限且刻意保留元数据的修改者。
 
-常规正文读取在 MCP 内完成。旧部署只有路径、没有引用或读取工具时，才在已有授权内按下面方式兼容读取；无法读取则明确证据缺口。示例路径须替换为**本次实际返回并核验的路径**：
+引用也可能在刚生成后不可用；这只说明本次引用无法读取，不能据此认定原网页或磁盘正文不存在。按需重取后仍失败、或 MCP 续读持续中断时，若本次响应同时给出具体文件路径，先核验该路径在已知服务输出目录内且对宿主可读。原生部署可用宿主工具定位所需章节并读取原文段落；保留来源 URL 与实际读取范围。文件不可见则选可用的原始页面阅读能力或说明缺口，不遍历无关文件、不更改配置；宿主安全拒绝不走此替代。
+
+常规正文读取在 MCP 内完成。旧部署只有路径、没有引用或读取工具时，原生服务可在已有授权内用宿主工具读取本次实际返回的正文文件；确认是 Docker 部署后才使用下面的兼容方式。无法读取则明确证据缺口，示例路径须替换为**本次实际返回并核验的路径**：
 
 ```powershell
 docker exec websearch-mcpserver sed -n '1,100p' '/data/fetchdata/实际返回的文件名.md'
@@ -157,16 +180,16 @@ MSYS_NO_PATHCONV=1 docker exec websearch-mcpserver sed -n '1,100p' '/data/fetchd
 
 缓存是否启用以服务端配置为准，缺省关闭；项目统计标签不改变缓存或检索范围。
 
-本分支网页缓存键包含 query、生效的 time_range 和 fetch_top_n，补抓及摘要沿用同一时间范围；不复用旧版无时间范围的网页缓存，旧记录按原策略清理。上游 v3.7.0 仍缺少网页 time_range。学术键含 query、time_range、engines，但缺少 page，翻页仍可能复用旧结果；学术缓存还不保留 EngineErrors，重复响应可能不再显示原部分失败警告。接口没有 bypass-cache 参数，不清缓存来完成普通查询；严格新鲜度或完整分页按证据缺口补充来源。本分支不持久缓存含临时文件提示的补抓结果，已有此类记录也不复用；普通长搜索缓存命中生成新文件和引用。旧部署的缓存文件路径仍可能过期。
+v3.10.2 网页缓存键包含 query、生效的 time_range 和 fetch_top_n，补抓及摘要沿用同一时间范围；不复用旧版无时间范围的网页缓存，旧记录按原策略清理。学术键含 query、time_range、engines，但缺少 page，翻页仍可能复用旧结果；学术缓存还不保留 EngineErrors，重复响应可能不再显示原部分失败警告。接口没有 bypass-cache 参数，不清缓存来完成普通查询；严格新鲜度或完整分页按证据缺口补充来源。含临时文件提示的补抓结果不持久缓存，已有此类记录也不复用；普通长搜索缓存命中生成新文件和引用。旧部署的缓存文件路径仍可能过期。
 
 ## 源码依据与验证边界
 
-本分支新增读取契约见仓库 [tool_result.go](../../../mcp/tool_result.go) 和 [MCP 回归测试](../../../mcp/result_delivery_test.go)。协议自动化不代表各宿主已自动选择读取工具；更新部署后仍需真实验收。
+2026-10-29 从本机服务读取了 `initialize`、`tools/list`、`resources/list` 和两个能力/健康资源，确认 v3.10.2、五工具 schema 及本页列出的功能开关；未据此宣称所有供应商可用或整条取证流程已实测。实现细节按下列固定版本源码核对：
 
-- [v3.7.0](https://github.com/daidaiJ/websearch-mcpserver/releases/tag/v3.7.0)、[v3.6.2](https://github.com/daidaiJ/websearch-mcpserver/releases/tag/v3.6.2)、[v3.6.1](https://github.com/daidaiJ/websearch-mcpserver/releases/tag/v3.6.1)、[v3.5.0](https://github.com/daidaiJ/websearch-mcpserver/releases/tag/v3.5.0)。
-- [工具参数/注册](https://github.com/daidaiJ/websearch-mcpserver/blob/v3.7.0/mcp/server.go)、[搜索实际时间与诊断](https://github.com/daidaiJ/websearch-mcpserver/blob/v3.7.0/mcp/tool_search.go)、[搜索落盘](https://github.com/daidaiJ/websearch-mcpserver/blob/v3.7.0/mcp/search_dump.go)。
-- [学术 handler/缓存](https://github.com/daidaiJ/websearch-mcpserver/blob/v3.7.0/mcp/tool_academic.go)、[学术编排](https://github.com/daidaiJ/websearch-mcpserver/blob/v3.7.0/pkg/search/adapter/academic_adapter.go)。
-- [正文/Jina](https://github.com/daidaiJ/websearch-mcpserver/blob/v3.7.0/mcp/tool_cleanfetch.go)、[PDF handler/分批](https://github.com/daidaiJ/websearch-mcpserver/blob/v3.7.0/mcp/tool_pdf.go)、[共享 WebFetch](https://github.com/daidaiJ/websearch-mcpserver/blob/v3.7.0/pkg/fetch/webfetch/webfetch.go)、[默认配置](https://github.com/daidaiJ/websearch-mcpserver/blob/v3.7.0/pkg/config/config.go)。
-- [file_search 参数与过滤](https://github.com/daidaiJ/websearch-mcpserver/blob/v3.7.0/mcp/tool_filesearch.go)、[Everything 接入指导](https://github.com/daidaiJ/websearch-mcpserver/blob/v3.7.0/skills/everything-http-server/SKILL.md)。
+- [工具参数](https://github.com/daidaiJ/websearch-mcpserver/blob/v3.10.2/mcp/tool.go)、[注册条件](https://github.com/daidaiJ/websearch-mcpserver/blob/v3.10.2/mcp/options.go)、[搜索时间与缓存](https://github.com/daidaiJ/websearch-mcpserver/blob/v3.10.2/mcp/tool_search.go)。
+- [学术 handler/缓存](https://github.com/daidaiJ/websearch-mcpserver/blob/v3.10.2/mcp/tool_academic.go)、[学术编排](https://github.com/daidaiJ/websearch-mcpserver/blob/v3.10.2/pkg/search/adapter/academic_adapter.go)。
+- [抓取路线](https://github.com/daidaiJ/websearch-mcpserver/blob/v3.10.2/mcp/tool_cleanfetch.go)、[PDF handler](https://github.com/daidaiJ/websearch-mcpserver/blob/v3.10.2/mcp/tool_pdf.go)、[正文引用读取](https://github.com/daidaiJ/websearch-mcpserver/blob/v3.10.2/mcp/tool_result.go)、[file_search](https://github.com/daidaiJ/websearch-mcpserver/blob/v3.10.2/mcp/tool_filesearch.go)。
+
+查询改写与垂直入口方法参考了 [multi-search-engine v3.0.0](https://api.skillhub.cn/api/v1/skills/multi-search-engine/file?path=SKILL.md&version=3.0.0&namespace=zcwl) 及本项目 2026-10-29 定向试用。该次搜狗微信搜索页可提供文章线索，原文路线受阻，不能据此承诺公众号正文可读；使用指南见[垂直入口与人工接续](retrieval-workflows.md#垂直入口与人工接续)。
 
 源码描述不是当前供应商可用性或 OCR 质量的证明；以本次实际返回与原文核验为准。历史成功记录不能替代当前部署的对应路径验证。

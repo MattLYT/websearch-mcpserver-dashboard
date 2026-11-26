@@ -30,7 +30,7 @@ dashboard:
   # 独立读/写白名单（CIDR 或裸 IP）；空 = 仅 loopback，任一非法条目整份 fail-closed。
   allowed_networks: []
   write_allowed_networks: []
-  # Docker 固定发布 -p 127.0.0.1:8338:8338，按服务端实测请求来源放行网关单地址 /32。
+  # Docker 固定发布 -p 127.0.0.1:8348:8348，按服务端实测请求来源放行网关单地址 /32。
   # 以下仅示意，不能照抄或扩大至整个 bridge 子网；写入仍须配置管理员口令。
   # allowed_networks: ["172.17.0.1/32"]
   # write_allowed_networks: ["172.17.0.1/32"]

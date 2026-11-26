@@ -24,7 +24,7 @@
 
 ### 本机 Windows 部署
 
-本机原生服务固定使用 `http://127.0.0.1:8338/mcp`，控制台为 `http://127.0.0.1:8338/dashboard/`。启停、升级、备份、恢复和验收入口见 [`docs/local/maintenance.md`](docs/local/maintenance.md)。
+本机原生服务固定使用 `http://127.0.0.1:8348/mcp`，控制台为 `http://127.0.0.1:8348/dashboard/`。启停、升级、备份、恢复和验收入口见 [`docs/local/maintenance.md`](docs/local/maintenance.md)。
 
 ---
 
@@ -68,7 +68,7 @@
 | 响应透明 | 失败清单、日期与检索溯源；请求取消贯穿各引擎并带单引擎软超时；超限搜索保留候选预览，完整结果落盘后提供 `result_ref`，通过 `cleanfetch` 的引用读取模式分段读取 |
 | 学术搜索 | 9 大学术引擎并行，按引用数 / 期刊权威 / PDF 可用性 / 新鲜度评分；DOI 跨引擎去重 |
 | 网页抓取 | `cleanfetch` 内置 SSRF / DNS rebinding 防护与超大文件预检，失败回退 Jina Reader；可选 `fetch_mode` 复用托管 MCP 抓取 |
-| PDF 解析 | 本地 PDF 文本优先提取，扫描件可回退 MinerU OCR；远程 MinerU 返回含图片 ZIP 地址；原文件超出单任务上限（默认 600 页）时本地 qpdf 裁切所选页，可配置自动分批与单次页数预算后分批上传；MinerU 等待可调，超时保留状态与任务引用，可续查原任务 |
+| PDF 解析 | 有 Token 时，本地 PDF 默认 MinerU 整本精准归档，复用已保存页与任务，Markdown、图片和 ZIP 长期保存在 PDF 旁；Agent 可先抽查复用旧 Markdown。支持按预算分批与重启后接续；远程 PDF 保持精准解析及文本回退。 |
 | LLM 摘要 | 可选接入 OpenAI 兼容 API 生成结构化摘要，支持流式推送 |
 | 系统代理 | Clash 等开启系统代理后，海外引擎 / Jina Reader 自动走代理 |
 | 本地文件检索 | `file_search` 基于 Everything 索引毫秒级定位本地文件，目录白名单防越界，词汇对齐二次过滤防上下文爆炸（需 Everything HTTP Server） |
@@ -153,7 +153,7 @@ autostart.vbs
 
 ## 本机控制中心（可选，默认关闭）
 
-`dashboard.enabled: true` 后，本机浏览器访问 `http://127.0.0.1:8338/dashboard/`。四个页面：总览 KPI 与客户端用量归组、搜索源健康与失败构成、请求级调用链（可筛选、可导出 CSV）、备份后写入白名单配置；全程被动观测，失败分类只报告，不干预调用。
+`dashboard.enabled: true` 后，本机浏览器访问 `http://127.0.0.1:8348/dashboard/`。四个页面：总览 KPI 与客户端用量归组、搜索源健康与失败构成、请求级调用链（可筛选、可导出 CSV）、备份后写入白名单配置；全程被动观测，失败分类只报告，不干预调用。
 
 ![控制中心总览](docs/images/dashboard-overview.jpg)
 
@@ -184,3 +184,5 @@ autostart.vbs
 ## 相关项目
 
 - [web-researcher](https://github.com/daidaiJ/web-researcher) — 配套 Qwen Code 扩展，将网络调研卸载到子智能体，保持主模型上下文干净（详见 [docs/architecture.md](docs/architecture.md)）
+
+取证接口：正文状态、独立论文身份核对与既有 PDF 包原页/块只读能力见 [工具说明](docs/search.md#cleanfetch--网页内容抓取)，长结果沿用 Unicode 引用分页。
