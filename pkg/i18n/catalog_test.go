@@ -11,7 +11,7 @@ package i18n
 //   - pkg/log 的 *T helper（日志层）；
 //   - i18n 的 T / TCtx 调用（dashboard 响应、MCP 资源正文等）；
 //   - jsonschema 结构体标签（MCP 参数描述）；
-//   - 旧控制中心与预览前端源码里的 web.* 引用（文案在控制中心入口注入）。
+//   - 控制中心 TypeScript 源码里的 web.* 引用（文案在控制中心入口注入）。
 
 import (
 	"encoding/json"
@@ -243,25 +243,8 @@ func collectUsedKeys(t *testing.T, root string) (used map[string]string, dynamic
 		})
 	})
 
-	// 旧前端只扫描直接维护的源文件，排除内嵌的预览构建产物。
-	webDir := filepath.Join(root, "pkg", "dashboard", "web")
-	entries, err := os.ReadDir(webDir)
-	if err != nil {
-		t.Fatalf("读取前端目录失败: %v", err)
-	}
-	for _, e := range entries {
-		if e.IsDir() {
-			continue
-		}
-		switch filepath.Ext(e.Name()) {
-		case ".js", ".html":
-		default:
-			continue
-		}
-		collectWebKeys(t, root, filepath.Join(webDir, e.Name()), record)
-	}
-	// 预览前端从 TypeScript 源码审计。测试里的模拟词典和生成产物不计入。
-	err = filepath.WalkDir(filepath.Join(root, "frontend", "src"), func(path string, d fs.DirEntry, err error) error {
+	// 扫描控制中心 TypeScript 源码，测试里的模拟词典和生成产物不计入。
+	err := filepath.WalkDir(filepath.Join(root, "frontend", "src"), func(path string, d fs.DirEntry, err error) error {
 		if err != nil {
 			return err
 		}
@@ -279,7 +262,7 @@ func collectUsedKeys(t *testing.T, root string) (used map[string]string, dynamic
 		return nil
 	})
 	if err != nil {
-		t.Fatalf("读取预览前端目录失败: %v", err)
+		t.Fatalf("读取控制中心前端目录失败: %v", err)
 	}
 	return used, dynamic
 }
@@ -290,12 +273,8 @@ func collectWebKeys(t *testing.T, root, path string, record func(string, string)
 	if err != nil {
 		t.Fatalf("读取 %s 失败: %v", path, err)
 	}
-	text := string(buf)
-	if filepath.Ext(path) != ".html" {
-		text = stripJSComments(text)
-	}
 	rel, _ := filepath.Rel(root, path)
-	for _, key := range webKeyRe.FindAllString(text, -1) {
+	for _, key := range webKeyRe.FindAllString(stripJSComments(string(buf)), -1) {
 		record(key, filepath.ToSlash(rel))
 	}
 }

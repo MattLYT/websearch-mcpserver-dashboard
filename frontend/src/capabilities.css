@@ -1,10 +1,10 @@
-:is(.cap-workspace, .cap-lab, .cap-modal, .cap-source-options) {
+:is(.cap-workspace, .cap-lab, .cap-modal, .cap-source-options, .set-core) {
   --cap-focus: color-mix(in srgb, var(--brand-accent, var(--accent)) 48%, var(--ink));
   --cap-tint: color-mix(in srgb, var(--brand-accent, var(--accent)) 10%, var(--panel));
   --cap-control-border: color-mix(in srgb, var(--muted) 44%, var(--panel));
 }
 
-:is(.cap-workspace, .cap-lab, .cap-modal, .cap-source-options) :focus-visible { outline: 2px solid var(--cap-focus); outline-offset: 3px; }
+:is(.cap-workspace, .cap-lab, .cap-modal, .cap-source-options, .set-core) :focus-visible { outline: 2px solid var(--cap-focus); outline-offset: 3px; }
 .cap-workspace { display: grid; grid-template-columns: minmax(142px, 170px) minmax(0, 1fr); gap: var(--gap); align-items: start; }
 .cap-module-menu { position: sticky; top: calc(var(--topbar) + var(--gap)); display: grid; gap: 3px; }
 .cap-module-menu a { padding: 8px 12px; border-radius: 9px; text-decoration: none; color: var(--muted); font-size: 13px; }

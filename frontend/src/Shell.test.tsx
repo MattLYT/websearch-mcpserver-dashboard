@@ -28,7 +28,7 @@ const scheme = Object.assign(new EventTarget(), { matches: false });
 
 beforeEach(() => {
   localStorage.clear();
-  history.replaceState(null, '', '/dashboard/next/');
+  history.replaceState(null, '', '/dashboard/');
   window.__DEFAULT_LOCALE__ = 'en';
   window.__I18N_CATALOGS__ = { en, zh };
   bootWindow.__BRAND__ = { title: 'Search research', theme: 'blue', accent: '#4260bd', footer: false };
@@ -65,7 +65,7 @@ describe('dashboard shell', () => {
     const heading = screen.getByRole('heading', { name: 'Traces', level: 1 });
     expect(heading).toBeInTheDocument();
     expect(screen.getByRole('link', { name: 'Traces' })).toHaveAttribute('aria-current', 'page');
-    expect(screen.getByRole('link', { name: 'Open original dashboard' })).toHaveAttribute('href', '/dashboard/#usage');
+    expect(location.hash).toBe('#traces');
     await waitFor(() => expect(heading).toHaveFocus());
   });
 
@@ -101,7 +101,7 @@ describe('dashboard shell', () => {
 
   it('runs the requested refresh and opens the source named by Overview', async () => {
     const user = userEvent.setup();
-    render(<App />);
+    render(<App views={{ sources: ({ item }) => <p>{item}</p> }} />);
     await user.click(screen.getByRole('button', { name: 'Refresh all data now' }));
     expect(refreshDraft).toHaveBeenCalledTimes(1);
     expect(screen.getByRole('status')).toHaveTextContent('Updated at');

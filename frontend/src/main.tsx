@@ -1,3 +1,5 @@
+import Settings, { SettingsCommands } from './Settings'
+import { CredentialCommands } from './SettingsCredentials'
 import { createRoot } from 'react-dom/client'
 import type { PropsWithChildren } from 'react'
 import App from './App'
@@ -10,10 +12,11 @@ import CapabilitiesCommands from './CapabilitiesCommands'
 import Traces from './Traces'
 import './tokens.css'
 
-const views = { sources: Sources, traces: Traces, capabilities: Capabilities, diagnostics: Diagnostics }
+const views = { settings: Settings, sources: Sources, traces: Traces, capabilities: Capabilities, diagnostics: Diagnostics }
 function Features({ children, refresh }: PropsWithChildren<{ refresh: number }>) {
   return <SourcesProvider>
     <SourcesCommands refresh={refresh} />
+    <SettingsCommands /><CredentialCommands />
     <CapabilitiesCommands refresh={refresh}>{children}</CapabilitiesCommands>
   </SourcesProvider>
 }

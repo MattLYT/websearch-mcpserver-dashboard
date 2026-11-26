@@ -14,6 +14,8 @@ export interface SettingsView {
   locked_fields?: Record<string, string>;
   options?: Record<string, string[]>;
   revision: string;
+  backups?: { name: string; created_at: string }[];
+  credential_status?: { pending_restart: boolean };
   admin_password_configured: boolean;
   admin_username_configured?: boolean;
   write_access: { allowed: boolean; reason?: string };
@@ -34,7 +36,7 @@ type FieldError = { message: string; rawValue?: string };
 type Phase = 'idle' | 'previewing' | 'preview' | 'saving' | 'verifying' | 'conflict';
 export type DiffLine = { key: string; file?: string; before?: SettingValue; after: SettingValue };
 type ConflictLine = DiffLine & { latest?: SettingValue; reason?: string };
-type PendingRestart = { targets: Values; error?: string };
+type PendingRestart = { targets: Values; error?: string; verifyCredentials?: boolean };
 
 const emptyDraft = { revision: '', draft: {} as Values, before: {} as Values, errors: {} as Record<string, FieldError> };
 const Context = createContext<ReturnType<typeof useDraftModel> | null>(null);
@@ -56,6 +58,7 @@ function fieldBlock(settings: SettingsView, key: string) {
 function validationError(settings: SettingsView, key: string, value: SettingValue): string {
   const original = saved(settings)[key];
   const options = settings.options?.[key];
+  if (value === null && (key === 'proxy.enabled' || key === 'keenable.enabled')) return '';
   if ((original != null && (value == null || typeof original !== typeof value || Array.isArray(original) !== Array.isArray(value))) ||
     (typeof value === 'number' && !Number.isFinite(value)) ||
     (options?.length && typeof value === 'string' && !options.includes(value))) return t('web.draft.invalid_value');
@@ -259,9 +262,19 @@ function useDraftModel() {
     setPhase('idle');
   }
 
-  async function verify(targets: Values) {
+  async function verify(targets: Values, verifyCredentials = false): Promise<boolean> {
     setPhase('verifying');
-    setRestart({ targets });
+    const pending = { targets, verifyCredentials };
+    setRestart(pending);
+    type RuntimeSnapshot = { runtime?: { started_at?: string } };
+    let original: string | undefined;
+    try {
+      original = (await api<RuntimeSnapshot>('overview', { signal: AbortSignal.timeout(5000) })).runtime?.started_at;
+      if (!original) throw new Error(t('web.draft.active_values_unconfirmed'));
+    } catch (error) {
+      setRestart({ ...pending, error: errorMessage(error) });
+      return false;
+    }
     let restartError: unknown;
     try {
       await securePost('restart', { confirm: true });
@@ -269,8 +282,8 @@ function useDraftModel() {
       // If the connection drops after the restart was accepted, the active config can still be verified.
       restartError = error;
       if (error instanceof ApiError && error.status >= 400 && error.status < 500) {
-        setRestart({ targets, error: errorMessage(error) });
-        return;
+        setRestart({ ...pending, error: errorMessage(error) });
+        return false;
       }
     }
     const deadline = Date.now() + 60000;
@@ -279,21 +292,22 @@ function useDraftModel() {
       if (Date.now() >= deadline) break;
       const signal = AbortSignal.timeout(Math.max(1, Math.min(3000, deadline - Date.now())));
       try {
-        const [active, overview] = await Promise.all([getSettings(signal), api<{ system?: object }>('overview', { signal })]);
-        if (overview.system && runtimeMatches(active, targets)) {
+        const [active, overview] = await Promise.all([getSettings(signal), api<RuntimeSnapshot>('overview', { signal })]);
+        if (overview.runtime?.started_at && overview.runtime.started_at !== original && runtimeMatches(active, targets) && (!verifyCredentials || active.credential_status?.pending_restart === false)) {
           ++readSequence.current;
           setSettings(active);
           setLoadError('');
           setRestart(undefined);
           setMessage({ text: t('web.msg.effective_config_confirmed'), error: false });
           window.dispatchEvent(new Event('websearch:configuration-applied'));
-          return;
+          return true;
         }
       } catch {
         // The endpoint can be temporarily unavailable while the daemon restarts.
       }
     }
-    setRestart({ targets, error: restartError ? errorMessage(restartError) : t('web.msg.saved_not_confirmed_within_60_seconds') });
+    setRestart({ ...pending, error: restartError ? errorMessage(restartError) : t('web.msg.saved_not_confirmed_within_60_seconds') });
+    return false;
   }
 
   async function save() {
@@ -306,7 +320,9 @@ function useDraftModel() {
       const targets = { ...settings?.pending_changes, ...preview.changes, ...result.changes };
       setBuffer(emptyDraft);
       setPreview(undefined);
-      if (result.restart_required || Object.keys(settings?.pending_changes ?? {}).length) await verify(targets);
+      if (result.restart_required || settings?.credential_status?.pending_restart || Object.keys(settings?.pending_changes ?? {}).length) {
+        await verify(targets, !!settings?.credential_status?.pending_restart);
+      }
       else {
         const active = await refresh();
         if (active && runtimeMatches(active, targets)) setMessage({ text: t('web.msg.effective_config_confirmed'), error: false });
@@ -320,20 +336,24 @@ function useDraftModel() {
     }
   }
 
-  async function retryRestart(next?: DraftCredentials) {
-    const pending = restart?.targets ?? settings?.pending_changes;
-    if (busy.current || phase !== 'idle' || !canWrite || !pending || !Object.keys(pending).length) return;
+  async function restartAndVerify(targets: Values, next?: DraftCredentials, options: { verifyCredentials?: boolean; discardDraft?: boolean } = {}) {
+    if (busy.current || phase !== 'idle' || !canWrite) return false;
     busy.current = true;
     remember(next);
+    if (options.discardDraft) setBuffer(emptyDraft);
     setMessage(undefined);
-    try { await verify(pending); }
+    try { return await verify(targets, options.verifyCredentials || !!settings?.credential_status?.pending_restart); }
     finally { setPhase('idle'); busy.current = false; }
+  }
+
+  async function retryRestart(next?: DraftCredentials) {
+    await restartAndVerify(restart?.targets ?? settings?.pending_changes ?? {}, next, { verifyCredentials: restart?.verifyCredentials });
   }
 
   return {
     settings, loadError, adminRequest, revision, draft, errors, count: keys.size, phase, canWrite, writeReason, fieldReason, value, stage, setFieldError,
-    undo, refresh, review, diff, cancelReview, save, conflicts, reconcile, hasCredentials, message, restart, retryRestart,
-    pendingRestart: Boolean(restart || Object.keys(settings?.pending_changes ?? {}).length),
+    undo, refresh, review, diff, cancelReview, save, conflicts, reconcile, hasCredentials, message, restart, retryRestart, restartAndVerify,
+    pendingRestart: Boolean(restart || settings?.credential_status?.pending_restart || Object.keys(settings?.pending_changes ?? {}).length),
   };
 }
 

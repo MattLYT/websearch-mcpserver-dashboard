@@ -185,11 +185,11 @@ body { margin: 0; }
 .next-main { max-width: 1470px; margin-inline: auto; padding: 28px clamp(20px, 2.7vw, 46px) 32px; }
 .next-heading { justify-content: space-between; margin-block-end: var(--gap); }
 .next-heading h1 { margin: 0; font-size: clamp(25px, 2vw, 32px); letter-spacing: -.035em; font-weight: 650; scroll-margin-top: calc(var(--topbar) + 12px); }
-.next-heading-meta { color: var(--muted); font-size: 12px; text-align: end; }
-.next-placeholder { display: grid; justify-items: start; gap: 12px; padding: var(--gap); border: 1px solid var(--line); border-radius: var(--radius-panel); }
-.next-placeholder p { margin: 0; color: var(--muted); }
-.next-placeholder .next-placeholder-item { display: flex; align-items: center; gap: 8px; color: var(--ink); font-weight: 600; }
-.next-placeholder a { display: inline-flex; align-items: center; gap: 8px; text-decoration-thickness: 1px; text-underline-offset: 3px; color: var(--next-focus); }
+
+
+
+
+
 
 .next-mobile-toggle, .next-mobile-overlay, .next-mobile-rail { display: none; }
 .next-command-overlay, .next-mobile-overlay {
@@ -286,7 +286,7 @@ html:has(.next-draft-bar[data-active]) .next-main { padding-block-end: var(--nex
   .next-search-pill { min-width: 128px; }
   .next-main { padding: 20px 16px 28px; }
   .next-heading { margin-block-end: 18px; }
-  .next-heading-meta { font-size: 11px; }
+
   .next-brand { min-height: 64px; }
 }
 

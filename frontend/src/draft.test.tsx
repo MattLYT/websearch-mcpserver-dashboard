@@ -97,7 +97,7 @@ describe('configuration draft', () => {
         restartAccepted = true;
         return response({ restarting: true }, 202);
       }
-      if (url.endsWith('/overview')) return response({ system: { mode: 'hybrid' } });
+      if (url.endsWith('/overview')) return response({ system: { mode: 'hybrid' }, runtime: { started_at: requests.some(write => write.url.endsWith('/restart')) ? 'second' : 'first' } });
       if (init?.method === 'POST') {
         const headers = new Headers(init.headers);
         expect(headers.get('X-Admin-User')).toBe('operator');

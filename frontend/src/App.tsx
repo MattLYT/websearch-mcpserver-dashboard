@@ -107,10 +107,10 @@ export default function App({ views, Features = NoFeatures }: { views?: Register
   useEffect(() => {
     function update() {
       const next = destinationFromHash();
-      if (location.hash === '#events') history.replaceState(null, '', destinationHash(next));
+      if (['#events', '#usage', '#tools'].includes(location.hash)) history.replaceState(null, '', destinationHash(next));
       setDestination(next);
     }
-    if (location.hash === '#events') update();
+    if (['#events', '#usage', '#tools'].includes(location.hash)) update();
     window.addEventListener('hashchange', update);
     return () => window.removeEventListener('hashchange', update);
   }, []);
@@ -272,15 +272,10 @@ export default function App({ views, Features = NoFeatures }: { views?: Register
           <main className="next-main" id="next-content">
             <div className="next-heading">
               <h1 ref={headingRef} tabIndex={-1}>{entry.label}</h1>
-              <span className="next-heading-meta">{t('web.next.preview')}</span>
             </div>
             {overviewActive ? <Overview onSource={name => go({ page: 'sources', item: name })} refresh={refresh} onSnapshot={updateBrand} onRefreshStatus={trackRefresh} />
               : View ? <View item={item} refresh={refresh} />
-              : <section className="next-placeholder" aria-label={entry.label}>
-                {item && <p className="next-placeholder-item"><Icon name={entry.icon} />{item}</p>}
-                <p>{t('web.next.pending_view')}</p>
-                <a href={`/dashboard/#${entry.legacyPage}`}>{t('web.next.open_legacy')}<Icon name="arrow" size={15} /></a>
-              </section>}
+              : null}
           </main>
         </div>
       </div>

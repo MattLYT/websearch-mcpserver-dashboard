@@ -1,11 +1,14 @@
 package dashboard
 
 import (
+	"time"
+
 	mcpserver "websearch/mcp"
 	"websearch/pkg/config"
 )
 
 type runtimeView struct {
+	StartedAt      time.Time  `json:"started_at"`
 	Version        string     `json:"version"`
 	UptimeSeconds  int64      `json:"uptime_seconds"`
 	MCPStateless   bool       `json:"mcp_stateless"`
@@ -58,7 +61,7 @@ func buildRuntimeView(conf config.Config) runtimeView {
 	proxyEndpoint := conf.Proxy.GetProxyEndpoint()
 	_, displayEndpoint := diagnosticEndpoint(proxyEndpoint)
 	return runtimeView{
-		Version: version, UptimeSeconds: int64(uptime.Seconds()),
+		StartedAt: mcpserver.ProcessStartedAt().UTC(), Version: version, UptimeSeconds: int64(uptime.Seconds()),
 		MCPStateless: conf.MCPStateless, MCPResources: conf.ResourcesEnabled(),
 		// The compatibility route was removed upstream and has no enable switch.
 		SearXNGEnabled: false,

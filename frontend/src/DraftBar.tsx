@@ -2,11 +2,12 @@ import * as Dialog from '@radix-ui/react-dialog';
 import { useEffect, useRef, useState, type FormEvent, type MouseEvent } from 'react';
 import { useDraft, type DiffLine, type SettingValue } from './draft';
 import { t, useLocale } from './i18n';
+import { destinationHash } from './navigation';
 import './draft.css';
 
 const display = (value: SettingValue | undefined) => value === undefined ? '—' : JSON.stringify(value);
 
-function Diff({ lines }: { lines: DiffLine[] }) {
+export function DraftDiff({ lines }: { lines: DiffLine[] }) {
   return <ul className="next-draft-lines">{lines.map(line => <li key={line.key}>
     <div><code>{line.key}</code>{line.file && <small>{line.file}</small>}</div>
     <p><del>{display(line.before)}</del><span aria-hidden="true"> → </span><ins>{display(line.after)}</ins></p>
@@ -79,6 +80,7 @@ export function DraftBar() {
           }}>{t('web.action.discard_all_unsaved_changes')}</button>
           <button type="button" className="next-draft-primary" disabled={!draft.canWrite || invalid.length > 0 || draft.phase !== 'idle'} onClick={event => start(event, 'review')}>{t('web.draft.review')}</button>
         </>}
+        {draft.restart?.error && <a className="next-draft-recovery" href={destinationHash({ page: 'settings', item: 'service:recovery' })}>{t('web.page.config_recovery')}</a>}
         {draft.count === 0 && draft.pendingRestart && <button type="button" className="next-draft-primary" disabled={!draft.canWrite || draft.phase !== 'idle'} onClick={event => start(event, 'retry')}>{t('web.action.retry_restart')}</button>}
       </div>
     </section>}
@@ -105,7 +107,7 @@ export function DraftBar() {
           </form>}
           {!intent && draft.phase === 'preview' && <>
             <Dialog.Description>{t('web.draft.preview_description')}</Dialog.Description>
-            <Diff lines={draft.diff} />
+            <DraftDiff lines={draft.diff} />
             <div className="next-draft-actions"><Dialog.Close>{t('web.action.cancel')}</Dialog.Close>
               <button type="button" className="next-draft-danger" disabled={!draft.canWrite} onClick={() => void draft.save()}>{t('web.action.save_and_restart')}</button>
             </div>

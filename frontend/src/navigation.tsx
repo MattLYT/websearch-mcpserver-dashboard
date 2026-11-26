@@ -37,27 +37,28 @@ export const PAGE_IDS = ['overview', 'traces', 'sources', 'capabilities', 'diagn
 export type PageId = typeof PAGE_IDS[number];
 export type Destination = { page: PageId; item?: string };
 
-type Page = { id: PageId; label: string; icon: IconName; legacyPage: string };
+type Page = { id: PageId; label: string; icon: IconName };
 export function navigationGroups(): Array<{ label: string; pages: Page[] }> {
   return [
     { label: t('web.next.monitor'), pages: [
-      { id: 'overview', label: t('web.page.overview_2'), icon: 'grid', legacyPage: 'overview' },
-      { id: 'traces', label: t('web.next.traces'), icon: 'activity', legacyPage: 'usage' },
+      { id: 'overview', label: t('web.page.overview_2'), icon: 'grid' },
+      { id: 'traces', label: t('web.next.traces'), icon: 'activity' },
     ] },
     { label: t('web.next.manage'), pages: [
-      { id: 'sources', label: t('web.page.search_sources'), icon: 'layers', legacyPage: 'sources' },
-      { id: 'capabilities', label: t('web.page.tools_capabilities'), icon: 'box', legacyPage: 'tools' },
-      { id: 'diagnostics', label: t('web.next.diagnostics'), icon: 'lab', legacyPage: 'sources' },
+      { id: 'sources', label: t('web.page.search_sources'), icon: 'layers' },
+      { id: 'capabilities', label: t('web.page.tools_capabilities'), icon: 'box' },
+      { id: 'diagnostics', label: t('web.next.diagnostics'), icon: 'lab' },
     ] },
     { label: t('web.next.system'), pages: [
-      { id: 'settings', label: t('web.page.settings'), icon: 'sliders', legacyPage: 'settings' },
+      { id: 'settings', label: t('web.page.settings'), icon: 'sliders' },
     ] },
   ];
 }
 
 export function destinationFromHash(): Destination {
   const [id, item] = location.hash.slice(1).split('/');
-  if (id === 'events') return { page: 'traces' };
+  if (id === 'tools') return { page: 'capabilities' };
+  if (id === 'events' || id === 'usage') return { page: 'traces' };
   const page = PAGE_IDS.find(candidate => candidate === id) ?? 'overview';
   if (!item || id !== page) return { page };
   try {

@@ -71,3 +71,4 @@
   .next-draft-bar { flex-wrap: wrap; gap: 6px; justify-content: flex-end; padding: 8px; }
   .next-draft-summary { flex: 1 0 100%; }
 }
+.next-draft-recovery { align-self: center; color: var(--ink); text-underline-offset: 3px; }

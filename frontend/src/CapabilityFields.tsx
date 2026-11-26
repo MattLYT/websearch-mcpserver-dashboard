@@ -4,17 +4,17 @@ import { t } from './i18n';
 import { Icon } from './navigation';
 
 type BaseField = { key: string; label: string; help?: string };
-type Field = BaseField & (
+export type Field = BaseField & (
   | { kind: 'boolean' | 'hosts' }
   | { kind: 'number'; min: number; max: number; integer: boolean }
   | { kind: 'select'; options: Record<string, string> }
-  | { kind: 'text'; maxLength: number; check?: (value: string) => boolean; issue?: string }
+  | { kind: 'text'; maxLength: number; check?: (value: string) => boolean; issue?: string; sensitiveEndpoint?: boolean }
 );
 
-const toggle = (key: string, label: string): Field => ({ key, label, kind: 'boolean' });
-const count = (key: string, label: string, min: number, max: number): Field => ({ key, label, kind: 'number', min, max, integer: true });
+export const toggle = (key: string, label: string): Field => ({ key, label, kind: 'boolean' });
+export const count = (key: string, label: string, min: number, max: number): Field => ({ key, label, kind: 'number', min, max, integer: true });
 const ratio = (key: string, label: string, min = 0): Field => ({ key, label, kind: 'number', min, max: 1, integer: false });
-const select = (key: string, label: string, options: string[] | Record<string, string>): Field => ({
+export const select = (key: string, label: string, options: string[] | Record<string, string>): Field => ({
   key, label, kind: 'select', options: Array.isArray(options) ? Object.fromEntries(options.map(value => [value, value])) : options,
 });
 
@@ -96,7 +96,7 @@ export function moduleFields(id: ModuleId): ModuleFields {
     case 'llm': return {
       description: t('web.capability.llm_help'), basic: [
         { key: 'llm.model_id', label: t('web.config.model'), kind: 'text', maxLength: 256, check: value => value === value.trim() && !/[\p{Cc}]/u.test(value) },
-        { key: 'llm.base_url', label: t('web.config.base_url'), kind: 'text', maxLength: 2048, check: validEndpoint, issue: t('web.capNext.endpoint_format') },
+        { key: 'llm.base_url', label: t('web.config.base_url'), kind: 'text', maxLength: 2048, check: validEndpoint, issue: t('web.capNext.endpoint_format'), sensitiveEndpoint: true },
       ], advanced: [
         count('llm.timeout_sec', t('web.config.timeout'), 1, 3600),
         count('llm.summary_progress_interval', t('web.config.progress_interval'), 1, 3600),
@@ -213,7 +213,7 @@ function CapabilityField({ field }: { field: Field }) {
         store.setFieldError(field.key, batchTooSmall ? t('web.config.invalid_page_batch') : t('web.draft.invalid_value'), raw);
       } else store.stage(field.key, val);
     } else if (field.kind === 'text' && field.check && !field.check(raw)) {
-      const mayContainCredentials = field.key === 'llm.base_url' && /[@?#]/.test(raw);
+      const mayContainCredentials = field.sensitiveEndpoint && /[@?#]/.test(raw);
       store.setFieldError(field.key, field.issue || t('web.draft.invalid_value'), mayContainCredentials ? undefined : raw);
     } else store.stage(field.key, raw);
   }
