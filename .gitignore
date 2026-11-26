@@ -79,3 +79,5 @@ pkg/dashboard/web/*.html
 
 # 本机工作留档（会话记忆等），不入库
 /.workbuddy/
+
+!pkg/dashboard/web/dist/index.html

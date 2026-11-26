@@ -13,6 +13,7 @@ import (
 	"net"
 	"net/http"
 	"net/url"
+	"path"
 	"strconv"
 	"strings"
 	"time"
@@ -132,11 +133,18 @@ func (h *Handler) registerRoutes(mux *http.ServeMux, guard, runtimeGuard func(ht
 	}
 	assets, _ := fs.Sub(webFiles, "web")
 	fileServer := http.FileServer(http.FS(assets))
+	h.registerPreview(mux, guard, assets)
 	// 内嵌资源禁止启发式缓存：二进制升级后浏览器必须立即取到新资源
 	mux.Handle("/dashboard/", guard(i18n.HTTP(func(w http.ResponseWriter, r *http.Request) {
 		w.Header().Set("Cache-Control", "no-cache")
 		if r.URL.Path == "/dashboard/" {
 			serveIndex(w, r, assets)
+			return
+		}
+		// The preview bundle is only served through its guarded entry point.
+		assetPath := path.Clean("/" + strings.TrimPrefix(r.URL.Path, "/dashboard/"))
+		if assetPath == "/dist" || strings.HasPrefix(assetPath, "/dist/") {
+			http.NotFound(w, r)
 			return
 		}
 		http.StripPrefix("/dashboard/", fileServer).ServeHTTP(w, r)
@@ -184,9 +192,13 @@ func serveIndex(w http.ResponseWriter, r *http.Request, assets fs.FS) {
 		return
 	}
 	code := i18n.FromContext(r.Context()).Code()
-	page = bytes.Replace(page, []byte(indexLangAnchor), []byte(`lang="`+htmlLang(code)+`"`), 1)
 	page = bytes.Replace(page, []byte(indexMessagesAnchor),
 		[]byte(`<script>window.__I18N__ = `+string(i18n.RawMessages(code, "web"))+`;</script>`), 1)
+	writeDashboardIndex(w, page, code)
+}
+
+func writeDashboardIndex(w http.ResponseWriter, page []byte, code string) {
+	page = bytes.Replace(page, []byte(indexLangAnchor), []byte(`lang="`+htmlLang(code)+`"`), 1)
 	w.Header().Set("Content-Type", "text/html; charset=utf-8")
 	_, _ = w.Write(page)
 }
