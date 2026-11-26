@@ -1,3 +1,4 @@
+import { formatters } from './formatters'
 import * as Dialog from '@radix-ui/react-dialog'
 import * as Popover from '@radix-ui/react-popover'
 import { useEffect, useRef, useState, type KeyboardEvent } from 'react'
@@ -204,8 +205,7 @@ function FilterCapsule({ label, value, options, select, free = false }: {
 function logTime(value: string, locale: string, compact = false) {
   const date = new Date(value)
   if (!Number.isFinite(date.getTime())) return '—'
-  return new Intl.DateTimeFormat(locale, compact
-    ? { timeStyle: 'medium' } : { month: 'short', day: 'numeric', hour: '2-digit', minute: '2-digit', second: '2-digit' }).format(date)
+  return formatters(locale)[compact ? 'clock' : 'logTime'].format(date)
 }
 
 function CallInspector({ call, previous, next, onClose, restoreFocus, refresh, sourceName }: {
@@ -216,7 +216,7 @@ function CallInspector({ call, previous, next, onClose, restoreFocus, refresh, s
   const requestId = call.request_id ?? ''
   const details = useRead(requestId && `${locale}:${requestId}`, refresh, signal => readAttempts(requestId, signal))
   const [clipboard, setClipboard] = useState<{ id: string; ok: boolean }>()
-  const number = new Intl.NumberFormat(locale)
+  const number = formatters(locale).count
   const latency = (value: number) => `${number.format(value)} ms`
   const entries = [
     [t('web.label.tool'), call.tool], [t('web.label.time'), logTime(call.occurred_at, locale)],
@@ -374,7 +374,7 @@ export default function Traces({ item, refresh }: { item?: string; refresh: numb
   const calls = load.value?.rows ?? []
   const options = optionsFor(catalog.value, usage.value, calls)
   const selected = calls.findIndex(row => row.id === selectedId)
-  const number = new Intl.NumberFormat(locale)
+  const number = formatters(locale).count
   const providerName = (id: string) => options.provider.find(([value]) => id === value)?.[1] ?? id
 
   useEffect(() => { setFilters(item ? { provider: item } : {}); setSelectedId(undefined) }, [item])

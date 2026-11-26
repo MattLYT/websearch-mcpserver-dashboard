@@ -30,7 +30,7 @@
   --line: rgba(0, 0, 0, 0.06);
   --ink: #202024;
   --muted: #64646c;
-  --accent: #286950;
+  --preset-accent: #286950;
   --ok: #287153;
   --warn: #92531b;
   --cooldown: #4755a2;
@@ -60,7 +60,7 @@
   --line: rgba(255, 255, 255, 0.08);
   --ink: #f3f3f5;
   --muted: #aaaab1;
-  --accent: #89cba9;
+  --preset-accent: #89cba9;
   --ok: #8acdad;
   --warn: #e6b477;
   --cooldown: #aab8ff;
@@ -71,16 +71,16 @@
   color-scheme: dark;
 }
 :root[data-brand="blue"] {
-  --accent: #315e9d;
+  --preset-accent: #315e9d;
 }
 :root[data-brand="mono"] {
-  --accent: #47474d;
+  --preset-accent: #47474d;
 }
 :root[data-theme="dark"][data-brand="blue"] {
-  --accent: #9ebcf5;
+  --preset-accent: #9ebcf5;
 }
 :root[data-theme="dark"][data-brand="mono"] {
-  --accent: #ccccd2;
+  --preset-accent: #ccccd2;
 }
 :root[data-density="compact"] {
   --gap: 16px;
@@ -90,4 +90,9 @@ code, pre, kbd, samp { font-family: var(--font-mono); }
 
 
 
-:root { --focus-accent: color-mix(in srgb, var(--brand-accent, var(--accent)) 32%, var(--ink)); }
+:root { --accent: var(--custom-accent, var(--preset-accent)); --control-edge: color-mix(in srgb, var(--muted) 78%, var(--panel)); --focus-accent: color-mix(in srgb, var(--brand-accent, var(--accent)) 32%, var(--ink)); }
+
+/* A configured accent reaches every brand surface; retain a readable edge on extreme colors. */
+:root[style*="--brand-accent"] {
+  --custom-accent: color-mix(in srgb, var(--brand-accent) 32%, var(--ink));
+}

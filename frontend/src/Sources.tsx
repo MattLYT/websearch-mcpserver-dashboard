@@ -1,7 +1,8 @@
+import { formatters } from './formatters'
 import * as Dialog from '@radix-ui/react-dialog';
 import { useEffect, useRef, useState, type ChangeEvent } from 'react';
 import { useDraft } from './draft';
-import { getLocale, t, useLocale } from './i18n';
+import { t, useLocale } from './i18n';
 import { Icon, destinationHash, useNavigate, type IconName } from './navigation';
 import { cooldownSeconds, useCooldownClock, useSourcesData, type QuotaItem, type Source, type SourceCategory } from './SourcesCommands';
 
@@ -19,9 +20,9 @@ const errors: Record<string, string> = {
 };
 const unknown = '—';
 const errorLabel = (kind?: string) => kind ? errors[kind] ? t(errors[kind]) : kind : t('web.status.unknown_error');
-const num = (value?: number) => typeof value === 'number' && Number.isFinite(value) ? value.toLocaleString(getLocale(), { maximumFractionDigits: 2 }) : unknown;
+const num = (value?: number) => typeof value === 'number' && Number.isFinite(value) ? formatters().decimal.format(value) : unknown;
 const ms = (value?: number) => value === undefined ? unknown : value >= 1000 ? `${num(value / 1000)} s` : `${num(value)} ms`;
-const date = (value: string) => Number.isFinite(Date.parse(value)) ? new Date(value).toLocaleString(getLocale(), { dateStyle: 'short', timeStyle: 'medium' }) : unknown;
+const date = (value: string) => Number.isFinite(Date.parse(value)) ? formatters().timestamp.format(new Date(value)) : unknown;
 const observation = (source: Source) => source.observation_status ?? source.status;
 const warning = (source: Source, now: number) => source.suspended && (!source.suspended_until || Date.parse(source.suspended_until) > now);
 
@@ -137,7 +138,7 @@ function FailureTags({ source }: { source: Source }) {
 function Metrics({ source }: { source: Source }) {
   const daily = source.today?.day ? source.today : undefined;
   const count = daily?.requests;
-  const rate = daily && daily.requests > 0 ? (daily.successes / daily.requests).toLocaleString(getLocale(), { style: 'percent', maximumFractionDigits: 1 }) : unknown;
+  const rate = daily && daily.requests > 0 ? formatters().percent.format(daily.successes / daily.requests) : unknown;
   const avg = daily && daily.requests > 0 ? Math.round(daily.duration_ms / daily.requests) : undefined;
   return <dl className="next-source-metrics">
     <div><dt>{t('web.label.attempts_today')}</dt><dd>{num(count)}</dd></div><div><dt>{t('web.label.success_rate')}</dt><dd>{rate}</dd></div>

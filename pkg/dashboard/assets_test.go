@@ -95,6 +95,20 @@ func TestDashboardServesEmbeddedApp(t *testing.T) {
 	if len(embeddedPaths) == 0 {
 		t.Fatal("dashboard HTML does not reference its embedded assets")
 	}
+	for _, path := range embeddedPaths {
+		asset := get(path, "en", true)
+		if !strings.Contains(asset.Header().Get("Cache-Control"), "immutable") || asset.Header().Get("ETag") == "" {
+			t.Fatalf("hashed resource must be re-usable: %s", path)
+		}
+		req := httptest.NewRequest(http.MethodGet, path, nil)
+		req.RemoteAddr = "127.0.0.1:8192"
+		req.Header.Set("If-None-Match", asset.Header().Get("ETag"))
+		resp := httptest.NewRecorder()
+		mux.ServeHTTP(resp, req)
+		if resp.Code != http.StatusNotModified || resp.Body.Len() != 0 {
+			t.Fatalf("expected conditional 304 for %s: %d", path, resp.Code)
+		}
+	}
 	const brandLogoPath = "/__admin/api/brand/logo"
 	for _, path := range []string{strings.TrimSuffix(dashboardPath, "/"), dashboardPath, embeddedPaths[0], dashboardPath + "logo-blue.png", brandLogoPath} {
 		if resp := get(path, "en", false); resp.Code != http.StatusForbidden {

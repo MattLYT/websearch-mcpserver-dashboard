@@ -7,6 +7,8 @@ import (
 	"encoding/json"
 	"io/fs"
 	"net/http"
+	"regexp"
+	"strconv"
 	"strings"
 
 	"websearch/pkg/i18n"
@@ -14,6 +16,9 @@ import (
 
 //go:embed web/dist web/logo-*.png
 var webFiles embed.FS
+
+// Vite content-addresses executable assets and fonts; the license files use stable names.
+var versionedAsset = regexp.MustCompile(`^assets/[A-Za-z0-9_-]+-[A-Za-z0-9_-]{8}\.(js|css|woff2)$`)
 
 const dashboardPath = "/dashboard/"
 const dashboardBootstrapAnchor = `<script id="websearch-bootstrap"></script>`
@@ -48,6 +53,10 @@ func (h *Handler) registerDashboardAssets(mux *http.ServeMux, guard func(http.Ha
 			if err != nil || !info.Mode().IsRegular() {
 				http.NotFound(w, r)
 				return
+			}
+			if versionedAsset.MatchString(name) {
+				w.Header().Set("Cache-Control", "private, max-age=31536000, immutable")
+				w.Header().Set("ETag", strconv.Quote(name))
 			}
 			http.ServeFileFS(w, r, dist, name)
 		}

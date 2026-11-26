@@ -315,3 +315,7 @@ html:has(.next-draft-bar[data-active]) .next-main { padding-block-end: var(--nex
   .next-topbar .next-round, .next-close-nav, .next-search-pill { min-width: 44px; min-height: 44px; }
   .next-segments button, .next-command-option { min-height: 36px; }
 }
+
+@media (forced-colors: active) {
+  .next-command-query input:focus-visible { outline: 2px solid Highlight; outline-offset: 2px; }
+}

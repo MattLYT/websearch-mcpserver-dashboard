@@ -1,3 +1,4 @@
+import { formatters } from './formatters'
 import { useEffect, useRef, useState, type CSSProperties, type ReactNode } from 'react'
 import { api } from './api'
 import { getLocale, t } from './i18n'
@@ -95,10 +96,10 @@ function useResource<T>(path: string, refresh: number): Resource<T> & { retry: (
   return { ...(result.path === path ? result : { status: 'loading' as const }), retry: () => setAttempt(value => value + 1) }
 }
 
-const number = (value: number) => new Intl.NumberFormat(getLocale()).format(value)
-const percent = (ratio: number) => new Intl.NumberFormat(getLocale(), { style: 'percent', maximumFractionDigits: 1 }).format(ratio)
+const number = (value: number) => formatters().count.format(value)
+const percent = (ratio: number) => formatters().percent.format(ratio)
 const asDate = (day: string) => new Date(`${day}T00:00:00Z`)
-const dayText = (day: string, long = false) => new Intl.DateTimeFormat(getLocale(), { month: long ? 'long' : 'numeric', day: 'numeric', timeZone: 'UTC' }).format(asDate(day))
+const dayText = (day: string, long = false) => formatters()[long ? 'longDay' : 'day'].format(asDate(day))
 const ms = (value: number) => t('web.overviewNext.milliseconds', { Count: number(Math.round(value)) })
 const daysText = (value: number) => t('web.overviewNext.days', { Count: value })
 const onOff = (enabled: boolean) => enabled ? t('web.label.on') : t('web.label.off_2')
