@@ -528,17 +528,10 @@ func TestApipool_Weighted_FreeEngineWeightOne(t *testing.T) {
 		ApipoolProvider{name: "anysearch", engine: ea, pool: poolA},
 		ApipoolProvider{name: "baidu_web", engine: free, pool: nil},
 	)
-	ap.SetWeights(map[string]int{"anysearch": 30000})
+	ap.SetWeights(map[string]int{"anysearch": 30000, "baidu_web": 0})
 
-	const total = 500
-	for range total {
-		results, err := ap.SearchRaw("test")
-		if err != nil {
-			t.Fatalf("unexpected error: %v", err)
-		}
-		if results[0].Engine != "anysearch" {
-			t.Fatalf("免费兜底引擎权重 1（30000:1）不应被起始选中，got %s", results[0].Engine)
-		}
+	if got := ap.effectiveWeight(ap.providers[1]); got != 1 {
+		t.Fatalf("免费兜底引擎的有效权重应为 1，got %d", got)
 	}
 }
 

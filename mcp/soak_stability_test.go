@@ -44,6 +44,8 @@ func TestLongRunStabilitySoak(t *testing.T) {
 		fmt.Fprint(w, "data: [DONE]\n\n")
 		flusher.Flush()
 	}))
+	// Idle HTTP connections otherwise change the goroutine count between samples.
+	srv.Config.SetKeepAlivesEnabled(false)
 	defer srv.Close()
 
 	oldSum := summarizerInst

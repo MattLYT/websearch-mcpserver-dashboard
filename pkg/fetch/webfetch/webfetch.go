@@ -24,16 +24,19 @@ import (
 // Result 封装 go-webfetch 的返回结果。
 type Result struct {
 	Title       string
+	ContentType string
 	Mode        string // "inline" 或 "saved_to_file"
 	Markdown    string
 	FilePath    string
 	TotalLines  int
 	TotalChars  int
 	AgentHint   string
-	PageCount   int    // PDF 内容：文档总页数（非 PDF 为 0）
-	Preamble    string // 页截断/选择说明，工具输出时置于正文前
-	ParseEngine string // PDF：实际解析器（pdf-lib / mineru-remote / mineru-ocr）
-	ParsedPages int    // PDF：本次实际解析页数；0 表示解析器未返回页数
+	PageCount   int            // PDF 内容：文档总页数（非 PDF 为 0）
+	Preamble    string         // 页截断/选择说明，工具输出时置于正文前
+	ParseEngine string         // PDF：实际解析器（pdf-lib / mineru-remote / mineru-ocr）
+	ParsedPages int            // PDF：本次实际解析页数；0 表示解析器未返回页数
+	Persistent  bool           // Local PDF packages outlive temporary reading references.
+	Metadata    map[string]any // Extraction facts travel separately from paginated text.
 }
 
 // fetchEngine 抽象 go-webfetch 抓取引擎，便于测试注入替身。
@@ -53,14 +56,18 @@ type mineruParser interface {
 	ParseStandardFile(ctx context.Context, filePath string) (string, error)
 	ResumeTask(ctx context.Context, taskRef string) (string, error)
 	ParseFileWithPages(ctx context.Context, filePath string, pages []int, maxPages int) (string, error)
+	ParseLocalArchive(ctx context.Context, source, output string, pages []int, batchSize, budget int) (*mineru.LocalResult, error)
+	ResumeLocalArchive(ctx context.Context, taskRef string) (*mineru.LocalResult, error)
 }
 
 // Fetcher 封装 go-webfetch Engine。
 type Fetcher struct {
-	engine          fetchEngine
-	mineru          mineruParser
-	mineruOCR       bool // 本地 PDF 库读不到文本时是否回退 MinerU OCR
-	mineruRemotePDF bool // 远程 PDF URL 是否走 MinerU 精准 API（配置 pdf_parser.mineru_remote_pdf）
+	engine           fetchEngine
+	mineru           mineruParser
+	mineruOCR        bool // 本地 PDF 库读不到文本时是否回退 MinerU OCR
+	mineruRemotePDF  bool // 远程 PDF URL 是否走 MinerU 精准 API（配置 pdf_parser.mineru_remote_pdf）
+	mineruPageBatch  int
+	mineruPageBudget int
 
 	outputDir      string        // 大文本落盘目录（清理范围仅限此目录）
 	fileTTL        time.Duration // 落盘文件保留时长
@@ -124,19 +131,21 @@ func NewFromConfig(cfg config.CleanFetchConfig, pdfCfg config.PDFParserConfig, p
 	log.InfoT("log.fetch.webfetch.webfetch_engine_enabled_output_dir_ttl", "outputDir", outputDir, "fileTTL", fileTTL, "maxInlineLines", maxInlineLines, "timeout", timeout)
 
 	f := &Fetcher{
-		engine:          engine,
-		mineruOCR:       pdfCfg.MinerUOCREnabled(),
-		mineruRemotePDF: pdfCfg.MinerURemotePDF,
-		outputDir:       outputDir,
-		fileTTL:         fileTTL,
-		maxInlineLines:  maxInlineLines,
-		maxInlineChars:  cfg.MaxInlineChars,
+		engine:           engine,
+		mineruOCR:        pdfCfg.MinerUOCREnabled(),
+		mineruRemotePDF:  pdfCfg.MinerURemotePDF,
+		outputDir:        outputDir,
+		fileTTL:          fileTTL,
+		maxInlineLines:   maxInlineLines,
+		maxInlineChars:   cfg.MaxInlineChars,
+		mineruPageBatch:  pdfCfg.GetMinerUPageBatchSize(),
+		mineruPageBudget: pdfCfg.GetMinerUPageBudget(),
 	}
 	f.startFileJanitor(fileTTL)
 
 	// 初始化 MinerU 客户端（有 Token 或开启 OCR 回退时）
 	if pdfCfg.MinerUEnabled() {
-		f.mineru = mineru.NewFromConfig(
+		client := mineru.NewFromConfig(
 			pdfCfg.MinerUToken,
 			pdfCfg.GetMinerUModel(),
 			pdfCfg.GetMinerULang(),
@@ -146,6 +155,8 @@ func NewFromConfig(cfg config.CleanFetchConfig, pdfCfg config.PDFParserConfig, p
 			proxyURL,
 			pdfCfg.GetMinerUPageLimit(),
 		)
+		client.SetLocalTaskDir(filepath.Join(outputDir, "mineru-local-tasks"))
+		f.mineru = client
 		if pdfCfg.MinerUOcr {
 			log.InfoT("log.fetch.webfetch.mineru_ocr_fallback_enabled_used_when", "minerUModel", pdfCfg.GetMinerUModel())
 		} else if pdfCfg.MinerUToken != "" {
@@ -157,7 +168,43 @@ func NewFromConfig(cfg config.CleanFetchConfig, pdfCfg config.PDFParserConfig, p
 }
 
 // Fetch 抓取网页或解析 PDF（自动检测 file:// 路径）。
-func (f *Fetcher) Fetch(ctx context.Context, rawURL string) (*Result, error) {
+func (f *Fetcher) Fetch(ctx context.Context, rawURL string) (result *Result, err error) {
+	defer func() {
+		if err != nil || result == nil {
+			return
+		}
+		status := fetchcontent.PageBodyStatus(result.Markdown, result.Title)
+		if result.Mode != "inline" {
+			file, readErr := os.Open(result.FilePath)
+			if readErr != nil {
+				result = nil
+				err = readErr
+				return
+			}
+			status, readErr = fetchcontent.PageBodyStatusReader(file, result.Title)
+			closeErr := file.Close()
+			if readErr != nil {
+				result = nil
+				err = readErr
+				return
+			}
+			if closeErr != nil {
+				result = nil
+				err = closeErr
+				return
+			}
+		}
+		if status.Status != "available" {
+			err = fmt.Errorf("%s: %w", i18n.T("fetch.webfetch.empty_body_js"), &webfetch.EmptyContentError{URL: rawURL, Title: result.Title, CharCount: result.TotalChars})
+			result = nil
+			return
+		}
+		if result.Metadata == nil {
+			result.Metadata = map[string]any{}
+		}
+		result.Metadata["body"] = status
+		result.Metadata["source_url"] = rawURL
+	}()
 	f.beginActivity()
 	defer f.endActivity()
 
@@ -175,6 +222,7 @@ func (f *Fetcher) Fetch(ctx context.Context, rawURL string) (*Result, error) {
 				Mode:        "inline",
 				Markdown:    md,
 				ParseEngine: "mineru-remote",
+				ContentType: "application/pdf",
 			}, nil
 		}
 		log.InfoT("log.fetch.webfetch.mineru_precise_api_parsing_failed_falling", "err", err)
@@ -184,11 +232,9 @@ func (f *Fetcher) Fetch(ctx context.Context, rawURL string) (*Result, error) {
 	if err != nil {
 		return nil, fmt.Errorf("%s: %w", classifyError(err), err)
 	}
-	if res.Mode == "inline" && !fetchcontent.HasPageBody(res.Markdown, res.Title) {
-		return nil, fmt.Errorf("%s: %w", i18n.T("fetch.webfetch.empty_body_js"), &webfetch.EmptyContentError{URL: rawURL, Title: res.Title, CharCount: res.TotalChars})
-	}
 	return &Result{
 		Title:       res.Title,
+		ContentType: res.ContentType,
 		Mode:        res.Mode,
 		Markdown:    res.Markdown,
 		FilePath:    res.FilePath,
@@ -257,6 +303,14 @@ func (f *Fetcher) ResumeMinerUTask(ctx context.Context, taskRef string) (*Result
 	defer f.endActivity()
 	if f.mineru == nil {
 		return nil, errors.New(i18n.T("fetch.webfetch.mineru_disabled"))
+	}
+	local, localErr := f.mineru.ResumeLocalArchive(ctx, taskRef)
+	if local != nil {
+		result, formatErr := localArchiveResult(local)
+		return result, errors.Join(localErr, formatErr)
+	}
+	if localErr != nil {
+		return nil, localErr
 	}
 	md, err := f.mineru.ResumeTask(ctx, taskRef)
 	if err != nil {
@@ -342,6 +396,7 @@ func (f *Fetcher) FetchPDFWithPages(ctx context.Context, rawURL string, pages []
 
 	out := &Result{
 		Title:       res.Title,
+		ContentType: res.ContentType,
 		Mode:        res.Mode,
 		Markdown:    res.Markdown,
 		FilePath:    res.FilePath,
@@ -476,6 +531,7 @@ func (f *Fetcher) parsePDFFileOpts(ctx context.Context, filePath string, opts []
 	}
 	return &Result{
 		Title:       res.Title,
+		ContentType: "application/pdf",
 		Mode:        mode,
 		Markdown:    res.Markdown,
 		FilePath:    res.FilePath,

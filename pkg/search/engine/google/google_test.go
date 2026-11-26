@@ -9,6 +9,7 @@ import (
 	"websearch/internal/testenv"
 
 	"websearch/pkg/antirobot"
+	"websearch/pkg/proxy"
 
 	"github.com/PuerkitoBio/goquery"
 )
@@ -403,10 +404,9 @@ func TestRecordSuccess_Reset(t *testing.T) {
 func TestGoogleSearch(t *testing.T) {
 	testenv.Require(t, testenv.Google)
 
-	proxyEndpoint := "http://127.0.0.1:7897"
 	engine := NewGoogle(GoogleOpts{
 		Enabled:      true,
-		ProxyResolve: func() string { return proxyEndpoint },
+		ProxyResolve: proxy.DetectSystemProxy,
 	})
 
 	resp, err := engine.Search("golang concurrency", 1, antirobot.TimeRangeNone)

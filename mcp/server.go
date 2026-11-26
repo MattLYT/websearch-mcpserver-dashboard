@@ -104,7 +104,11 @@ func registerTools(server *mcp.Server, conf config.Config) {
 		Description: i18n.T("mcp.tool.cleanfetch.desc"),
 		Annotations: &mcp.ToolAnnotations{ReadOnlyHint: true, DestructiveHint: new(bool)},
 	}, func(ctx context.Context, req *mcp.CallToolRequest, params *CleanFetchParams) (*mcp.CallToolResult, any, error) {
-		return cleanFetch(ctx, req, params, conf.CleanFetch.Enabled)
+		result, extra, err := cleanFetch(ctx, req, params, conf.CleanFetch.Enabled)
+		if err != nil && result != nil {
+			return result, extra, nil // Preserve structured extraction facts with the tool error.
+		}
+		return result, extra, err
 	})
 	log.InfoT("log.mcp.available_tool_cleanfetch")
 	setState("cleanfetch", "registered")
@@ -175,7 +179,14 @@ func RegisterRouter(mux *http.ServeMux, conf config.Config) {
 		mcpServer *mcp.Server
 	)
 	getServer := func() *mcp.Server {
-		once.Do(func() { mcpServer = NewMCPServer(conf, nil) })
+		once.Do(func() {
+			opts := &mcp.ServerOptions{}
+			if conf.MCPStateless {
+				// A stateless session cannot send the SDK's keepalive requests.
+				opts.KeepAlive = -1
+			}
+			mcpServer = NewMCPServer(conf, opts)
+		})
 		return mcpServer
 	}
 	handler := mcp.NewStreamableHTTPHandler(func(req *http.Request) *mcp.Server {
