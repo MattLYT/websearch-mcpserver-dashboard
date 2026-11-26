@@ -6,6 +6,7 @@
 package googlenews
 
 import (
+	"context"
 	"encoding/xml"
 	"fmt"
 	"io"
@@ -14,7 +15,9 @@ import (
 	"strings"
 	"time"
 
+	"websearch/pkg/admission"
 	"websearch/pkg/antirobot"
+	webclient "websearch/pkg/client"
 	"websearch/pkg/log"
 	"websearch/pkg/proxy"
 )
@@ -74,6 +77,8 @@ func NewGoogleNews(opts GoogleNewsOpts) antirobot.Engine {
 func (e *gnewsEngine) Name() string                    { return "googlenews" }
 func (e *gnewsEngine) Region() antirobot.NetworkRegion { return antirobot.RegionInternational }
 
+var _ antirobot.ContextEngine = (*gnewsEngine)(nil)
+
 // editionParams 常用新闻版本的 RSS 区域参数（hl 语言 / gl 地区 / ceid 版本标识）。
 var editionParams = map[string][3]string{
 	"zh-CN": {"zh-CN", "CN", "CN:zh-Hans"},
@@ -108,23 +113,35 @@ type rssItem struct {
 }
 
 func (e *gnewsEngine) Search(query string, page int, timeRange antirobot.TimeRange) (*antirobot.SearchResponse, error) {
+	return e.SearchContext(context.Background(), query, page, timeRange)
+}
+
+// SearchContext 实现 antirobot.ContextEngine：ctx 取消后请求立即中止。
+func (e *gnewsEngine) SearchContext(ctx context.Context, query string, page int, timeRange antirobot.TimeRange) (*antirobot.SearchResponse, error) {
+	if ctx == nil {
+		ctx = context.Background()
+	}
+	if err := ctx.Err(); err != nil {
+		return nil, err
+	}
 	// RSS 无翻页参数，第 2 页起返回空
 	if page > 1 {
 		return &antirobot.SearchResponse{Engine: "googlenews", Results: []antirobot.Result{}}, nil
 	}
 	if !e.limiter.Allow() {
-		return &antirobot.SearchResponse{Engine: "googlenews", Results: []antirobot.Result{}}, nil
+		// 本端限流：返回哨兵错误而不是「空结果 + nil」，否则归因链路把它记成零结果（B12）
+		return antirobot.LocalLimitSkipped("googlenews")
 	}
 
 	u := e.buildURL(query, timeRange)
-	req, err := http.NewRequest("GET", u, nil)
+	req, err := http.NewRequestWithContext(ctx, "GET", u, nil)
 	if err != nil {
 		return nil, err
 	}
 	req.Header.Set("User-Agent", "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/131.0.0.0 Safari/537.36")
 	req.Header.Set("Accept", "application/rss+xml, application/xml, text/xml, */*")
 
-	resp, err := e.client.Do(req)
+	resp, err := webclient.Do(e.client, req)
 	if err != nil {
 		return nil, err
 	}
@@ -138,7 +155,9 @@ func (e *gnewsEngine) Search(query string, page int, timeRange antirobot.TimeRan
 	}
 
 	results := e.parseRSS(body)
-	e.resolvePublisherURLs(results)
+	if !admission.IsDiagnostic(ctx) {
+		e.resolvePublisherURLs(results)
+	}
 	return &antirobot.SearchResponse{Engine: "googlenews", Results: results}, nil
 }
 

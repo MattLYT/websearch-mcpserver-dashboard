@@ -74,12 +74,16 @@ func (b *BaiduSearchImpl) Search(query string) (string, error) {
 
 // SearchRawWithTimeRange 实现 core.SearchTimeRanger 接口，支持动态时间范围。
 func (b *BaiduSearchImpl) SearchRawWithTimeRange(query string, lookbackDays int) ([]core.SearchResult, error) {
+	return b.SearchRawWithTimeRangeContext(context.Background(), query, lookbackDays)
+}
+
+func (b *BaiduSearchImpl) SearchRawWithTimeRangeContext(ctx context.Context, query string, lookbackDays int) ([]core.SearchResult, error) {
 	request := *b
 	request.recency = ""
 	if lookbackDays > 0 {
 		request.recency = lookbackDaysToRecency(lookbackDays)
 	}
-	return request.SearchRaw(query)
+	return request.search(ctx, query)
 }
 
 // lookbackDaysToRecency 将天数转换为百度 API 的 recency 值。
@@ -118,17 +122,23 @@ func (b *BaiduSearchImpl) search(ctx context.Context, query string) ([]core.Sear
 		Recency:      b.recency,
 	}
 	rep := baidSearchReponse{}
-	key := b.keys.Next()
-	res, err := client.DefaultClient.R().SetContext(ctx).SetHeader(b.authHeader, fmt.Sprintf("Bearer %s", key)).SetBody(req).SetResult(&rep).Post(b.hostUlr)
+	ctx, key, finish, err := b.keys.searchKey(ctx, b.name, query)
 	if err != nil {
-		return nil, &KeyError{Key: key, Err: fmt.Errorf("%s, %w", i18n.T("provider.baidu.call_failed"), err)}
+		return nil, err
+	}
+	res, err := client.Request(ctx).SetHeader(b.authHeader, fmt.Sprintf("Bearer %s", key)).SetBody(req).SetResult(&rep).Post(b.hostUlr)
+	finish(res != nil && res.RawResponse != nil)
+	if err != nil {
+		// 传输层失败与 key 无关（超时/DNS/连接重置），不冷却 key
+		return nil, NewKeyError(KeyErrorTransport, key, fmt.Errorf("%s, %w", i18n.T("provider.baidu.call_failed"), err))
 	}
 	// 非 200 通常意味着鉴权/配额/参数错误，显式暴露状态码与服务端消息，避免误报为“内容为空”
 	if res.StatusCode() != 200 {
+		kind := keyErrorKindByStatus(res.StatusCode())
 		if rep.Message != "" {
-			return nil, &KeyError{Key: key, Err: errors.New(i18n.T("provider.baidu.bad_status_msg_code", "Status", res.StatusCode(), "Message", rep.Message, "Code", rep.Code))}
+			return nil, NewKeyError(kind, key, errors.New(i18n.T("provider.baidu.bad_status_msg_code", "Status", res.StatusCode(), "Message", rep.Message, "Code", rep.Code)))
 		}
-		return nil, &KeyError{Key: key, Err: errors.New(i18n.T("provider.baidu.bad_status_body", "Status", res.StatusCode(), "Body", res.String()))}
+		return nil, NewKeyError(kind, key, errors.New(i18n.T("provider.baidu.bad_status_body", "Status", res.StatusCode(), "Body", res.String())))
 	}
 	if len(rep.References) == 0 {
 		return nil, errors.New(i18n.T("provider.baidu.empty_content"))
@@ -146,7 +156,7 @@ func (b *BaiduSearchImpl) MergeContent(query string, results []core.SearchResult
 
 	buf := core.MDSearchHeader(query, len(results))
 	for i, val := range results {
-		if core.ShowMeta {
+		if core.ShowMetaEnabled() {
 			buf += core.FormatMDScore(i+1, val.Title, val.Url, val.Engine, core.FormatScore(val.Score), core.FormatDateSource(val.PublishDate, val.DateSource), val.Content)
 		} else {
 			buf += core.FormatMD(i+1, val.Title, val.Url, val.Content)

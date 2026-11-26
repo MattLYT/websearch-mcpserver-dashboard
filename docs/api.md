@@ -7,7 +7,6 @@
 - [Go Module API（server 包）](#go-module-api-server-包)
 - [HTTP API](#http-api)
   - [MCP 端点](#mcp-端点)
-  - [SearXNG 兼容端点](#searxng-兼容端点)
   - [观测端点](#观测端点)
   - [Admin 端点](#admin-端点)
 
@@ -62,7 +61,7 @@ func (s *Server) RefCount() int32
 func (s *Server) Run(conf config.Config, onListening ...func()) error
 ```
 
-完整启动流程：初始化搜索引擎、MCP 路由、SearXNG 路由、Admin 路由、缓存清理协程，然后监听端口（默认 `127.0.0.1:8338`）并阻塞直到收到 `SIGINT`/`SIGTERM` 信号或引用计数归零。监听成功后才调用 `onListening` 回调（可用于写 PID 文件）；监听失败（如端口占用）返回错误，不 panic。退出时自动执行优雅关闭（停止缓存清理 → HTTP Shutdown → 关闭 WebFetch → 关闭 SQLite → 清理 PID 文件）。
+完整启动流程：初始化搜索引擎、MCP 路由、Admin 路由、缓存清理协程，然后监听端口（默认 `127.0.0.1:8338`）并阻塞直到收到 `SIGINT`/`SIGTERM` 信号或引用计数归零。监听成功后才调用 `onListening` 回调（可用于写 PID 文件）；监听失败（如端口占用）返回错误，不 panic。退出时自动执行优雅关闭（停止缓存清理 → HTTP Shutdown → 关闭 WebFetch → 关闭 SQLite → 清理 PID 文件）。
 
 适合 CLI 或独立部署场景。
 
@@ -75,6 +74,8 @@ func (s *Server) Handler(conf config.Config) http.Handler
 仅初始化组件并返回注册了所有路由的 `http.Handler`，**不启动 HTTP Server**。
 
 适合嵌入场景——调用方自行创建 `http.Server`，可复用已有端口、TLS 配置或中间件栈。
+
+**嵌入边界**：组件初始化是急切的，`Run` 会把搜索引擎/缓存构造失败作为 error 返回；`Handler` 仍以 panic 暴露（便于启动期 fail-fast），嵌入方应在调用前校验配置，或在边界 `recover` 后转为自身错误返回。装配使用包级单例，按进程单实例设计，多个 `Server` 实例共享同一组组件；需要多实例请拆进程。`Run` 的端口监听失败返回 error，不 panic。
 
 ### 使用示例
 
@@ -97,6 +98,8 @@ func main() {
 ```
 
 #### 方式二：嵌入已有 HTTP Server
+
+嵌入式 Handler 使用与独立 HTTP 服务相同的额度账本。每个进程运行一个 WebSearch MCP 实例。宿主停止接收请求并等在途请求退出后，调用 `srv.Close()` 释放服务资源。
 
 ```go
 package main
@@ -137,7 +140,10 @@ func main() {
 
     ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
     defer cancel()
-    httpSrv.Shutdown(ctx)
+    // 关闭超时时，由宿主负责处理尚未退出的请求。
+    if err := httpSrv.Shutdown(ctx); err == nil {
+        _ = srv.Close()
+    }
 }
 ```
 
@@ -159,14 +165,14 @@ MCP 客户端通过此端点完成协议握手、工具列表获取和工具调�
 
 | 工具名 | 说明 | 参数 |
 |--------|------|------|
-| `smartsearch` | 网络检索 | `query`（必填）、`intent`（可选，LLM 启用时可用）、`time_range`（可选，月；省略/null 为 3，显式 0 不发送时间筛选，负数拒绝；上游粒度不同）、`fetch_top_n`（可选：不传与旧版一致只返回自带内容（服务端默认 0 可配），传 0 只要标题摘要和 URL，传 1-5 获取前 N 条页面原文——API 引擎走快速路径、网页引擎内部抓取，反爬拦截会显式标注） |
+| `smartsearch` | 网络检索 | `query`（与 `queries` 二选一）、`queries`（最多 5 条批量）、`intent`（可选，LLM 启用时可用）、`time_range`（可选，月；省略/null 为 3，显式 0 不发送时间筛选，负数拒绝；上游粒度不同）、`depth`（`fast`/`balanced`/`deep`）、`sources`（`web`/`academic`）、`max_chars`（共享正文预算）、`fetch_top_n`（可选：不传与旧版一致只返回自带内容（服务端默认 0 可配），传 0 只要标题摘要和 URL，传 1-5 获取前 N 条页面原文——API 引擎走快速路径、网页引擎内部抓取，反爬拦截会显式标注）、`include_domains`/`exclude_domains`（可选，最多 20 条；按 host 含子域匹配，排除优先，在正文抓取与截断前执行，仅作用于 web） |
 | `academicsearch` | 学术论文检索（arXiv / Crossref / OpenAlex / PubMed / Europe PMC / DBLP / DOAJ 等） | `query`（必填；也可直接传 DOI 或 arXiv id 走单篇精确查询，忽略 `time_range`/`page`，仍遵守已启用来源与指定 `engines`）、`engines`（可选）、`time_range`（可选：`year`/`month`/`week`/`day`）、`page`（可选） |
 | `cleanfetch` | URL 抓取返回 Markdown，或读取已保存正文；始终注册 | `url`/`urls`（抓取，合并去重最多 5 个，需 `cleanfetch.enabled=true`）；或 `result_ref`（引用读取）及 `offset`（默认 0）、`limit`（默认/0 为 4096，上限 8192）；两种模式互斥，分页字段仅用于引用模式 |
 | `pdf_parser` | PDF 解析与本地精准归档 | `path`（PDF 路径/URL 或已有本地解析包）、`pages`（原页码）、`task_ref`（续查；与 path/pages/output_dir 互斥）、`wait_seconds`（0–1800）、`output_dir`（可选本地包目录）。本地有 Token 默认整本归档，按每次页预算接续，结果在 PDF 旁同名 `.mineru/`，复用已有页和任务，持久保存 Markdown、图片及原始 ZIP。远程或无 Token 文本提取仍默认前 20 页。 |
 | `file_search` | 本地文件快速检索（Everything 索引，只读，Windows 专属） | `query`（必填，Everything 语法）、`folder`（可选目录限定，接受 Git Bash `/d/code/ai` 风格）、`match_case`/`whole_word`/`match_regex`/`match_diacritics`（可选原生过滤）、`max_results`（默认 10，硬上限 20）、`page`（页码，默认 1）、`sort`/`descending`、`exclude`（可选 NOT 排除项）、`min_alignment`（可选，覆盖服务端对齐阈值）、`time_format`（`datetime`/`iso`/`filetime`） — 无 enabled 开关：首个 MCP 客户端接入时探测 `everything.url`，通过即注册，探测不过不暴露；仅 Windows，Linux 发行版不建议启用（除非 WSL 指向 Windows 宿主）；`everything.roots` 白名单强制限定检索范围，二次过滤（对齐重排/噪声降权/阈值）防止弱匹配打爆上下文 |
 
-
 本地精准归档会上传所选页面，关闭 OCR 回退不禁止精准上传。解析包不随临时 `result_ref` 过期，再次传 PDF/包路径可取得新读取引用；包目录不可写时在上传前报错。Agent 可先抽查并复用旧 Markdown，无需调用解析器。
+
 #### 响应行为
 
 `cleanfetch` 的结构化结果分别提供 `body.status`（`available` / `empty` / `unavailable` / `unknown`）与稳定 `reason`、来源及 `paper` 身份。`available` 只表示提取正文可用，不保证相关、真实或足够回答；标题和已验证导航空壳不算正文，有效短正文保留。传 `expected_paper`（DOI 或 arXiv，可含版本）可独立核对正文，未传时不声明指定论文匹配。精确学术查询的 `results[].paper` 区分请求/元数据/正文身份，`matched` / `mismatch` / `unverified` 不互相继承；PDF 候选不等于实际 PDF，响应类型无法观察时为 `unknown`。
@@ -223,51 +229,6 @@ claude mcp add --transport http websearch-mcp http://localhost:8338/mcp
 
 ---
 
-### SearXNG 兼容端点
-
-| 属性 | 值 |
-|------|-----|
-| 路径 | `GET /searxng/search` |
-| 参数 | `q` — 搜索关键词 |
-| Content-Type | `application/json` |
-
-提供与 SearXNG 兼容的搜索接口，可对接 LiteLLM 等框架。
-
-> **鉴权**：配置了 `auth_token` 时需携带 `Authorization: Bearer <token>` 或 `X-API-Key: <token>` 头，否则返回 401；`q` 为空返回 400；无可用引擎返回 503。
-
-#### 请求示例
-
-```
-GET /searxng/search?q=golang+concurrency
-```
-
-#### 响应格式
-
-```json
-{
-  "query": "golang concurrency",
-  "results": [
-    {
-      "title": "...",
-      "url": "https://...",
-      "content": "..."
-    }
-  ]
-}
-```
-
-#### LiteLLM 配置示例
-
-```yaml
-search_tools:
-  - search_tool_name: searxng-search
-    litellm_params:
-      search_provider: searxng
-      api_base: http://localhost:8338/searxng
-```
-
----
-
 ### 观测端点
 
 | 属性 | 值 |
@@ -275,9 +236,9 @@ search_tools:
 | 路径 | `GET /metrics` |
 | Content-Type | `text/plain; version=0.0.4; charset=utf-8` |
 
-Prometheus / OpenMetrics 文本格式的只读聚合：今日 MCP 工具调用（按工具名）与搜索供应商调用（按供应商名）的请求数、成功/失败数、缓存命中数、延迟分桶，数据全部来自遥测库的脱敏记录（查询只存哈希与关键词，不含 URL、原文或密钥），不做主动探测。
+Prometheus / OpenMetrics 文本格式的只读聚合。进程内指标始终可用：在飞 HTTP 请求数、进程 uptime、goroutine 数、堆分配字节数与 `websearch_telemetry_enabled`。MCP 工具调用（按工具名）与搜索供应商调用（按供应商名）的请求数、成功/失败数、缓存命中数与延迟分桶由进程内计数器聚合，抓取 `/metrics` 不回读 SQLite，进程启动后累计、跨天清零。遥测库只负责控制台历史持久化（只存脱敏元数据，查询只存哈希与关键词，不含 URL、原文或密钥），不做主动探测。
 
-- 需 `dashboard.enabled: true`（遥测库随控制中心启用）；未启用返回 503。
+- 业务计数不依赖控制中心，有调用事件即输出；`websearch_telemetry_enabled` 只表示 SQLite 持久化遥测是否启用（`dashboard.enabled: true` 为 1，关闭为 0）。
 - 端点只读，与写操作守卫无关；只接受 `GET` / `HEAD`。
 - 示例：`curl -s http://127.0.0.1:8338/metrics`
 

@@ -17,10 +17,12 @@ cmd/ ──► server/ ──► mcp/ ──► pkg/search (composition root) �
                                         │                                ├──► provider / adapter / enhance
                                         │                                └──► core (type contracts, leaf)
                                         └──► pkg/academic ──► antirobot
-mcp/ ──► pkg/fetch/{webfetch,jina,mineru} ──► go-webfetch / MinerU
-mcp/ searxng/ ──► pkg/search (root); pkg/cache  pkg/llm ──► pkg/search/core (contract leaf only)
+mcp/ ──► pkg/fetch/{webfetch,jina,mineru,pdfium} ──► go-webfetch / MinerU / PDFium (optional dynamic library)
+mcp/ ──► pkg/search (root); pkg/cache  pkg/llm ──► pkg/search/core (contract leaf only)
 all packages ──► pkg/config  pkg/log  pkg/client  pkg/proxy  pkg/antirobot  pkg/daemon
 ```
+
+`pkg/errcode` is a leaf package (standard library only): `core`, `telemetry`, `provider`, `webfetch` and `mcp` share one set of stable error codes, so classification no longer depends on localized text.
 
 ## 2. Package Responsibilities & Key Interfaces
 
@@ -30,7 +32,6 @@ all packages ──► pkg/config  pkg/log  pkg/client  pkg/proxy  pkg/antirobot
 |---------|----------------|----------------------|
 | `cmd/` | Entry point: config loading, platform init (Windows proxy detection etc.) | `main` |
 | `server/` | HTTP lifecycle, routing, graceful shutdown | `Run`; shutdown order references `mcp.GetWebFetch/GetCache` |
-| `searxng/` | SearXNG-compatible endpoint, reuses the same engine group | `mcp.GetSearchGroup()` |
 | `mcp/` | MCP protocol layer: registration & schemas & handlers of the 4 tools, cache & summary orchestration | `server.go registerTools`, `tool.go` (params/wiring), `tool_search.go`, `tool_academic.go`, `tool_cleanfetch.go`, `tool_pdf.go`, `tool_summarize.go`, `security.go` (SSRF/HEAD pre-checks + per-hop redirect re-checks), `options.go` (webfetch lazily initializes for fetch_top_n) |
 
 ### pkg/search — search orchestration (7 subpackages)
@@ -40,8 +41,8 @@ all packages ──► pkg/config  pkg/log  pkg/client  pkg/proxy  pkg/antirobot
 | `search` (root) | **Composition root**: `SearchGroup` assembly + public type aliases (external code keeps using `search.SearchResult` etc.) | `NewFromConfig(conf) *SearchGroup`, `SearchGroup{Primary, Fallback, Academic}` |
 | `search/core` | Type-contract leaf: shared by all subpackages, **must not** import other search subpackages | `SearchInf`, `SearchResult`, `SearchTimeRanger`, `ContextSearcher`/`ContextTimeRanger`/`ContextAcademicSearcher`, `DiagnosticsSearcher`/`ContextDiagnosticsSearcher`, `AcademicSearcher`, `ScoreBucket`, `FilterByScore/SortByScore`, `NormalizeURL`, `FormatMD` result formatters |
 | `search/engine` | Low-level web engines (HTTP fetching + anti-bot params), implement `antirobot.Engine` | `Engine` + `Opts` of `baidu/bing/ddg/google` |
-| `search/provider` | API provider adapters (implement `SearchInf`) + key pool | `NewTavilySearch/NewExaSearchWithResults/NewAnysearchSearch/NewDoubaoSearch/NewYuanbaoSearch/NewBaiduAISearch/NewBaiduSeach`, `KeyPool` (per-provider SK rotation), `KeyError` |
-| `search/provider/mcphub` | Hosted-MCP cascade hub (implements `SearchInf` + `Fetch`) | `New`, presets (parallel/anysearch/exa/firecrawl), MCP Streamable HTTP client, `priority`/`round-robin`, engine backends in rotation/fallback, independent search/fetch cooldowns |
+| `search/provider` | API provider adapters (implement `SearchInf`) + key pool | `NewTavilySearch/NewExaSearchWithResults/NewAnysearchSearch/NewDoubaoSearch/NewYuanbaoSearch/NewBaiduAISearch/NewBaiduSeach`, `KeyPool` (per-provider SK rotation; `Next`/`NextUsable`, `MarkInvalid`/`MarkInvalidFor`), `KeyError` (carries a `Kind`: auth/rate_limit/transport/content) |
+| `search/provider/mcphub` | Hosted-MCP cascade hub (implements `SearchInf` + `Fetch`) | `New`, presets (parallel/anysearch/exa/firecrawl), MCP Streamable HTTP client (inbound UA passthrough), `priority`/`round-robin`, engine backends in rotation/fallback, independent search/fetch cooldowns |
 | `search/adapter` | Adapts "non-API" sources into `SearchInf` | `EngineSearchAdapter` (antirobot.Engine → SearchInf), `BingSearchAdapter`, `BaiduWithFallback`, `AcademicAdapter` |
 | `search/apipool` | Cross-provider rotation strategy (sibling of hybrid) | `ApipoolSearchImpl` (round-robin/priority/weighted), `ApipoolProvider` |
 | `search/hybrid` | Concurrent multi-engine strategy | `HybridSearchImpl` (concurrent calls, request-context propagation with per-engine soft timeout, dedup & merge, per-engine `EngineFilter`, failure diagnostics) |
@@ -56,14 +57,17 @@ all packages ──► pkg/config  pkg/log  pkg/client  pkg/proxy  pkg/antirobot
 | `pkg/fetch/webfetch` | Enhanced fetching (SSRF/DNS-rebinding protection + PDF branch + large-text spill to file) | `Fetcher.Fetch`, `Fetcher.FetchPDFWithPages` |
 | `pkg/fetch/jina` | Jina Reader fallback fetching (needs proxy) | `Reader.Fetch` |
 | `pkg/fetch/mineru` | MinerU AI-enhanced PDF parsing (OCR/tables/formulas) | `Client.ParseURL/ParseFile` |
+| `pkg/fetch/pdfium` | Experimental PDFium dynamic-library text backend (purego lazy load, serialized in-process; archives ship a standard library under `third_party/pdfium/<arch>/`; falls back to pure Go when missing/unloadable) | `Parser.Extract`, `ResolvePath`, `SearchDirs`, `ErrUnavailable`, `ErrNoText` |
 | `pkg/llm` | LLM client + search-result summarizer | `Client.Chat/ChatStream`, `Summarizer.Summarize/SummarizeStream` |
-| `pkg/antirobot` | Anti-detection common layer (**cross-domain, stays top-level**) | `Engine`, `Searcher`, rate limiters, `TimeRange` |
-| `pkg/cache` | SQLite cache (6h TTL, key includes intent/fetch_top_n) | `Cache.Lookup/Store/UpdateSummary` |
+| `pkg/antirobot` | Anti-detection common layer (**cross-domain, stays top-level**) | `Engine`, `ContextEngine` (optional ctx entry), `Searcher`, rate limiters, `TimeRange`, `NextCooldownDuration` (the single cooldown-escalation rule), `ErrLocalRateLimit` (local-limit sentinel), `LocalLimitSkipped`, `SleepCtx` |
+| `pkg/cache` | SQLite cache (6h expiry, key includes intent/fetch_top_n) | `Cache.Lookup/Store/UpdateSummary`, `ErrStaleGeneration` (sentinel for generation-stale writes) |
 | `pkg/client` | Shared HTTP client for API providers (timeout/retry/proxy) | `Client` |
 | `pkg/config` | All config structs + Viper loading + env overrides | `Load`, each `XxxConfig` |
 | `pkg/proxy` | System proxy detection (registry/WinHTTP, 10s TTL) + transport pool | `DetectSystemProxy` |
 | `pkg/daemon` | Reference-counted process management | — |
 | `pkg/log` | Logging setup | — |
+| `pkg/errcode` | Stable cross-package error codes (timeout / rate_limit / challenge / blocked / access_denied / parse / no_result / network / off_topic) | `CodeOf`, `New`, `Wrap`, `Message` |
+| `bench/quality` | Offline ranking replay: fixed English/Chinese fixtures, P@8 / R@8 / MRR@8 output and regression floors | `go test ./bench/quality/` |
 
 ## 3. "I want to change X" Lookup Table
 
@@ -74,8 +78,10 @@ all packages ──► pkg/config  pkg/log  pkg/client  pkg/proxy  pkg/antirobot
 | Add a hosted MCP server / adjust cascade order | presets and `config.MCPHubConfig.GetServers` in `pkg/search/provider/mcphub/hub.go`; fetch order lives in `fetchPageWithFallback` in `mcp/tool_cleanfetch.go` |
 | Adjust mode composition / fallback order | `pkg/search/mode/factory.go`; the mode switch lives in root `factory.go` |
 | Change multi-engine dedup/merge/per-engine filtering | `pkg/search/hybrid/hybrid.go` |
-| Change apipool rotation strategy / key invalidation | `pkg/search/apipool/apipool.go` (key-pool primitive in `provider/keypool.go`) |
-| Change scoring (RRF/boosts/threshold/MMR) | `pkg/search/enhance/` (web) and `enhance/academic_enhance.go` (academic); the ScoreBucket struct lives in `search/core` |
+| Change apipool rotation strategy / key invalidation | `pkg/search/apipool/apipool.go` (key-pool primitive in `provider/keypool.go`); provider pools are passed through the named fields of `mode.ProviderPools` |
+| Change `/metrics` series | Process metrics live in `renderProcessMetrics` in `server/metrics.go`; tool/provider aggregates come from the in-process counters in `pkg/telemetry/runtime.go` (`RuntimeSnapshot`), with no SQLite read-back on scrape |
+| Change scoring (RRF/boosts/threshold/MMR) | `pkg/search/enhance/` (web) and `enhance/academic_enhance.go` (academic); the ScoreBucket struct lives in `search/core`; run `bench/quality` afterwards and check P@8 / R@8 / MRR@8 |
+| Change failure classification / add an error code | Add the code in `pkg/errcode`; `core.ClassifyFailure`, `telemetry.ClassifyErrorKind` and `mcp.isAntiBotFailure` read it first and fall back to English/Chinese keywords |
 | Change result Markdown rendering | `pkg/search/core/format_md.go` (shared by all engines) |
 | Change engine rate limits / anti-detection | `pkg/antirobot/` layer + engine Opts; **do not** re-implement rate limiting inside engine packages |
 | Add/remove academic sources / DOI lookup / OA completion | `pkg/academic/`; the academic tool description is in `mcp/server.go buildAcademicToolDescription` |
@@ -83,6 +89,7 @@ all packages ──► pkg/config  pkg/log  pkg/client  pkg/proxy  pkg/antirobot
 | Add a config option | `pkg/config/config.go` + both `config.example.yaml` + `docs/configuration*.md` (tool params also `docs/search*.md`, `docs/api*.md`) |
 | Change fetching behavior (UA/timeout/spill thresholds) | `pkg/fetch/webfetch/webfetch.go` (the underlying library is `github.com/daidaiJ/go-webfetch`) |
 | Change PDF page ranges / MinerU policy | Tool params in `mcp/tool_pdf.go` (`pages`) + `pkg/fetch/webfetch` (`FetchPDFWithPages`) + config `pdf_parser.max_pages` |
+| Change the local PDF text backend / PDFium try-once / default backend | `pkg/fetch/pdfium/` (lazy load & extraction) + `parseLocalPDFWithPages` in `pkg/fetch/webfetch/webfetch.go` + config `pdf_parser.pdfium.{enabled,path,mode}` |
 | Change cache semantics (key/TTL/hit types) | `pkg/cache/` + `webSearchCacheQuery` et al. in `mcp/tool_search.go` |
 | Change URL security checks / size pre-checks | `mcp/security.go` (MCP-layer pre-checks) + `pkg/fetch/webfetch` (library-level BlockPrivateIP, defense in depth) |
 
@@ -100,7 +107,7 @@ mcp/server.go registerTools (registers With/NoIntent schema pair depending on LL
         │                                / apipool.ApipoolSearchImpl (rotation)
         │                                / provider.* (single provider)
         │          each provider/adapter ─► pkg/search/engine/* or external APIs
-        │                                  ─► pkg/antirobot (rate limit/TLS/UA)
+        │                                  ─► pkg/antirobot (rate limit / UA rotation; TLS fingerprint only in webfetch)
         ├► postSearchFilter (single-engine score/maxsize filtering, FilterByScore from core)
         ├► enrichFetchedTopN ─► ensureWebFetch (lazily initializes when cleanfetch/pdf_parser are off)
         │                      └► pkg/fetch/webfetch (fetch_top_n body extraction, SSRF+HEAD pre-checks+byte cap)
@@ -140,7 +147,8 @@ mcp/tool_pdf.go PDFParserHandler
       ├► parsePagesSpec (pages expression validation: "1-10", "1,3,5-7")
       ├► resolvePDFPath (local path/file:// vs remote http(s); remote goes through SSRF+HEAD pre-checks)
       └► pkg/fetch/webfetch Fetcher.FetchPDFWithPages (pages + pdf_parser.max_pages)
-            ├► local: go-webfetch ledongthuc per-page extraction (keeps CJK cleanup / structure heuristics)
+            ├► local: go-webfetch ledongthuc per-page extraction (keeps CJK cleanup / structure heuristics; comparison: docs/pdf-parser.md)
+            │        └► optional PDFium dynamic library (pkg/fetch/pdfium, experimental): archives ship a standard library under third_party/pdfium/<arch>/; fallback=try once after the local library fails; primary=PDFium first; missing/unloadable library falls back automatically, MinerU and guard chains unchanged
             ├► remote: MinerU standard API (page_ranges first; when requested pages exceed the per-task limit (mineru_page_limit, default 600) or source page/URL is rejected, the source is downloaded, cropped per mineru_page_batch_size batches with qpdf and uploaded serially under the mineru_page_budget with per-batch MCP progress notifications, returning a complete ZIP URL)
             │        or webfetch pipeline routing PDF by Content-Type
             └► on truncation Result.Preamble states total pages and how to continue with pages
@@ -204,7 +212,7 @@ Two languages are supported, `zh` and `en`, selected by the main config `languag
 |---|---|---|
 | Logs | process default (`i18n.Configure(conf.Language)`) | at startup |
 | MCP tool descriptions and parameter schemas | process default | fixed at tool registration; changing it needs a restart |
-| HTTP (control center, SearXNG endpoint) | `Accept-Language` negotiation, falling back to the process default | per request |
+| HTTP (control center) | `Accept-Language` negotiation, falling back to the process default | per request |
 
 **Catalogs**: `pkg/i18n/locales/<domain>.<lang>.json` — flat JSON, symbolic stable keys, values in go-i18n template syntax (`{{.Name}}` placeholders, `{"one": …, "other": …}` plural forms). Adding a language means adding one file per domain and appending its tag to `supported` in `pkg/i18n/language.go`; changing wording touches JSON only, never code.
 

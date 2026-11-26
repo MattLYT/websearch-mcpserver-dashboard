@@ -3,10 +3,12 @@
 package mode
 
 import (
+	"errors"
 	"strings"
 
 	"websearch/pkg/antirobot"
 	"websearch/pkg/config"
+	"websearch/pkg/i18n"
 	"websearch/pkg/log"
 	"websearch/pkg/search/adapter"
 	"websearch/pkg/search/apipool"
@@ -17,7 +19,9 @@ import (
 	"websearch/pkg/search/engine/github"
 	"websearch/pkg/search/engine/google"
 	"websearch/pkg/search/engine/googlenews"
+	"websearch/pkg/search/engine/mojeek"
 	"websearch/pkg/search/engine/so360"
+	"websearch/pkg/search/engine/sogou"
 	"websearch/pkg/search/engine/wikipedia"
 	"websearch/pkg/search/hybrid"
 	"websearch/pkg/search/provider"
@@ -31,6 +35,8 @@ import (
 type EngineAdapters struct {
 	BaiduWeb  *adapter.EngineSearchAdapter
 	So360     *adapter.EngineSearchAdapter
+	Sogou     *adapter.EngineSearchAdapter
+	Mojeek    *adapter.EngineSearchAdapter
 	Wikipedia *adapter.EngineSearchAdapter
 	GNews     *adapter.EngineSearchAdapter
 	GitHub    core.SearchInf // GitHubWithFallback（API 失败回退 Bing 站点限定检索）
@@ -46,6 +52,12 @@ func BuildEngineMode(conf config.Config, fallback *adapter.BingSearchAdapter, ad
 	}
 	if ads.So360 != nil {
 		engines = append(engines, ads.So360)
+	}
+	if ads.Sogou != nil {
+		engines = append(engines, ads.Sogou)
+	}
+	if ads.Mojeek != nil {
+		engines = append(engines, ads.Mojeek)
 	}
 	if ads.Wikipedia != nil {
 		engines = append(engines, ads.Wikipedia)
@@ -89,6 +101,12 @@ func BuildMCPHubMode(conf config.Config, ads EngineAdapters, fallback *adapter.B
 	if ads.So360 != nil {
 		engines["so360"] = ads.So360
 	}
+	if ads.Sogou != nil {
+		engines["sogou"] = ads.Sogou
+	}
+	if ads.Mojeek != nil {
+		engines["mojeek"] = ads.Mojeek
+	}
 	if ads.Wikipedia != nil {
 		engines["wikipedia"] = ads.Wikipedia
 	}
@@ -115,6 +133,37 @@ func BuildMCPHubMode(conf config.Config, ads EngineAdapters, fallback *adapter.B
 	fallbacks := hub.FallbackNames()
 	log.InfoT("log.search.mode.search_mode_mcphub_rotation_fallback_final", "join", strings.Join(hub.RotationNames(), " → "), "join2", strings.Join(fallbacks, " → "))
 	return hub
+}
+
+// buildApipoolMCPHub 构建 apipool 后备补充源使用的托管 MCP 级联。
+// 本地网页引擎不重复注入：apipool 里 baidu_web 已作为独立供应商兜底，
+// 这里只让托管 server 之间级联与冷却。
+//
+// taken 是 apipool 已装好的供应商标识；同名托管 server 会被跳过，避免同一
+// 来源（如 anysearch / exa）在同一进程里被两条链路重复请求、叠加 IP 限流。
+func buildApipoolMCPHub(conf config.Config, taken map[string]bool) (core.SearchInf, error) {
+	hubCfg := conf.MCPHub
+	if conf.Apipool.DedupeMCPHubSources() && len(taken) > 0 {
+		servers := hubCfg.GetServers()
+		kept := make([]config.MCPHubServerConfig, 0, len(servers))
+		for _, s := range servers {
+			name := strings.ToLower(strings.TrimSpace(s.Name))
+			if taken[name] {
+				log.InfoT("log.search.mode.apipool_mcphub_source_deduped", "name", s.Name)
+				continue
+			}
+			kept = append(kept, s)
+		}
+		if len(kept) == 0 {
+			return nil, errors.New(i18n.T("provider.mcphub.no_backends"))
+		}
+		hubCfg.Servers = kept
+	}
+	hub, err := mcphub.New(hubCfg, conf.Proxy.ProxyResolver(), nil)
+	if err != nil {
+		return nil, err
+	}
+	return hub, nil
 }
 
 // BuildBaiduMode 百度千帆搜索（enable_ai_search 控制端点，失败自动回退百度网页搜索）。
@@ -231,13 +280,32 @@ func BuildYuanbaoMode(conf config.Config, pool *provider.KeyPool, fallback *adap
 	return newYuanbaoFromConf(pool, conf)
 }
 
+// ProviderPools groups the optional API-key pools by provider. Named fields
+// keep call sites readable and stop a new provider from silently shifting
+// positional arguments.
+type ProviderPools struct {
+	Anysearch *provider.KeyPool
+	Baidu     *provider.KeyPool
+	Tavily    *provider.KeyPool
+	Exa       *provider.KeyPool
+	Doubao    *provider.KeyPool
+	Yuanbao   *provider.KeyPool
+	Tinyfish  *provider.KeyPool
+	Keenable  *provider.KeyPool
+}
+
 // BuildApipoolMode API Key 池轮转模式：每次请求只调用一个供应商，失败自动切换下一个。
 // 跨请求时供应商选择由策略决定（round-robin / priority / weighted），Key 均 round-robin 轮转。
 // 供应商顺序由 conf.Apipool.Engines 配置控制（默认 anysearch → baidu → tavily → exa）。
 // 百度端点由 baidu.enable_ai_search 配置控制（默认 true=智能搜索）。
-func BuildApipoolMode(conf config.Config, anysearchPool, baiduPool, tavilyPool, exaPool, doubaoPool, yuanbaoPool, tinyfishPool, keenablePool *provider.KeyPool, baiduWeb *adapter.EngineSearchAdapter) core.SearchInf {
+func BuildApipoolMode(conf config.Config, pools ProviderPools, baiduWeb *adapter.EngineSearchAdapter) core.SearchInf {
+	anysearchPool, baiduPool := pools.Anysearch, pools.Baidu
+	tavilyPool, exaPool := pools.Tavily, pools.Exa
+	doubaoPool, yuanbaoPool := pools.Doubao, pools.Yuanbao
+	tinyfishPool, keenablePool := pools.Tinyfish, pools.Keenable
 	// 按配置顺序构建供应商（web 兜底始终追加在末尾）
 	var providers []apipool.ApipoolProvider
+	insertMCPHubAt := -1
 	for _, name := range conf.Apipool.GetEngines() {
 		if !conf.APISourceEnabled(name) {
 			continue
@@ -287,8 +355,30 @@ func BuildApipoolMode(conf config.Config, anysearchPool, baiduPool, tavilyPool, 
 			// keyed 端点按 credits 计费；pool 为 nil 走 public 免 Key 档（按 IP 限流）
 			keenable := provider.NewKeenableSearch(keenablePool, conf.Keenable.IsLive(), 0)
 			providers = append(providers, apipool.NewApipoolProvider("keenable", keenable, keenablePool))
+		case "mcphub":
+			// 先占位，等全部供应商装好后再构建：去重需要知道哪些来源已在 apipool 里。
+			insertMCPHubAt = len(providers)
 		default:
 			log.InfoT("log.search.mode.apipool_unknown_provider_skipped", "name", name)
+		}
+	}
+	// 后备补充源：未显式写进 engines 时，把托管 MCP 级联追加在已配置供应商之后、
+	// baidu_web 之前。无 Key 可用，能分摊匿名限流、提供额外搜索用量。
+	if conf.Apipool.MCPHubFallback && insertMCPHubAt < 0 {
+		insertMCPHubAt = len(providers)
+	}
+	if insertMCPHubAt >= 0 {
+		taken := make(map[string]bool, len(providers))
+		for _, p := range providers {
+			taken[p.Name()] = true
+		}
+		if hub, err := buildApipoolMCPHub(conf, taken); err == nil {
+			p := apipool.NewApipoolProvider("mcphub", hub, nil)
+			providers = append(providers, p)
+			copy(providers[insertMCPHubAt+1:], providers[insertMCPHubAt:len(providers)-1])
+			providers[insertMCPHubAt] = p
+		} else {
+			log.WarnT("log.search.mode.apipool_mcphub_unavailable", "err", err)
 		}
 	}
 	// 百度网页搜索作为最终兜底（无需 Key，始终在末尾）
@@ -310,7 +400,11 @@ func BuildApipoolMode(conf config.Config, anysearchPool, baiduPool, tavilyPool, 
 }
 
 // BuildHybridMode 全引擎混合模式：Anysearch（有 Key 走轮转 / 无 Key 匿名档）+ 百度搜索 + 百度网页 + 360 + Wikipedia + Google News + Tavily + Exa + 豆包（有 Key 时）+ Bing + Google + DuckDuckGo。
-func BuildHybridMode(conf config.Config, anysearchPool, baiduPool, tavilyPool, exaPool, doubaoPool, yuanbaoPool, tinyfishPool, keenablePool *provider.KeyPool, ads EngineAdapters, fallback *adapter.BingSearchAdapter) core.SearchInf {
+func BuildHybridMode(conf config.Config, pools ProviderPools, ads EngineAdapters, fallback *adapter.BingSearchAdapter) core.SearchInf {
+	anysearchPool, baiduPool := pools.Anysearch, pools.Baidu
+	tavilyPool, exaPool := pools.Tavily, pools.Exa
+	doubaoPool, yuanbaoPool := pools.Doubao, pools.Yuanbao
+	tinyfishPool, keenablePool := pools.Tinyfish, pools.Keenable
 	var engines []core.SearchInf
 	if conf.APISourceEnabled("anysearch") {
 		// A nil pool uses the anonymous tier, governed by the same source switch.
@@ -324,6 +418,12 @@ func BuildHybridMode(conf config.Config, anysearchPool, baiduPool, tavilyPool, e
 	}
 	if ads.So360 != nil {
 		engines = append(engines, ads.So360)
+	}
+	if ads.Sogou != nil {
+		engines = append(engines, ads.Sogou)
+	}
+	if ads.Mojeek != nil {
+		engines = append(engines, ads.Mojeek)
 	}
 	if ads.Wikipedia != nil {
 		engines = append(engines, ads.Wikipedia)
@@ -457,6 +557,41 @@ func InitSo360Engine(conf config.Config) *adapter.EngineSearchAdapter {
 	})
 	a := adapter.NewEngineSearchAdapter("so360", eng)
 	log.InfoT("log.search.mode.360_search_engine_enabled_direct_connection")
+	return a
+}
+
+// InitSogouEngine 初始化搜狗引擎（国内直连可用，零 Key；命中 antispider 时透传拦截错误）。
+func InitSogouEngine(conf config.Config) *adapter.EngineSearchAdapter {
+	if !conf.Sogou.Enabled {
+		return nil
+	}
+	blocked := bing.MergeBlocked(conf.BlackListHost, conf.Sogou.Blocked)
+	eng := sogou.NewSogou(sogou.SogouOpts{
+		Enabled: true,
+		Blocked: blocked,
+		PerSec:  conf.Sogou.PerSec,
+		PerMin:  conf.Sogou.PerMin,
+	})
+	a := adapter.NewEngineSearchAdapter("sogou", eng)
+	log.InfoT("log.search.mode.sogou_engine_enabled_direct_connection")
+	return a
+}
+
+// InitMojeekEngine 初始化 Mojeek 引擎（独立英文索引，零 Key；altcha PoW 挑战由引擎内求解）。
+func InitMojeekEngine(conf config.Config) *adapter.EngineSearchAdapter {
+	if !conf.Mojeek.Enabled {
+		return nil
+	}
+	blocked := bing.MergeBlocked(conf.BlackListHost, conf.Mojeek.Blocked)
+	eng := mojeek.NewMojeek(mojeek.MojeekOpts{
+		Enabled:    true,
+		Blocked:    blocked,
+		PerSec:     conf.Mojeek.PerSec,
+		PerMin:     conf.Mojeek.PerMin,
+		SafeSearch: conf.Mojeek.SafeSearch,
+	})
+	a := adapter.NewEngineSearchAdapter("mojeek", eng)
+	log.InfoT("log.search.mode.mojeek_engine_enabled_altcha")
 	return a
 }
 
@@ -654,6 +789,8 @@ func applySmartSearchFilters(hs *hybrid.HybridSearchImpl, conf config.Config) {
 	// Wigolo 本地评分增强（默认启用）
 	enhance := sc.Enhance == nil || *sc.Enhance
 	hs.SetEnhance(enhance, sc.RelevanceThreshold)
+	// 数据/统计意图的官方一手源加分（默认启用）
+	hs.SetPrimarySourceBoost(sc.PrimarySourceBoostEnabled())
 	if enhance {
 		log.InfoT("log.search.mode.wigolo_score_enhancement_enabled_threshold", "relevanceThreshold", sc.RelevanceThreshold)
 	}

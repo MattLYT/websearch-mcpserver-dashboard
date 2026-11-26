@@ -7,6 +7,8 @@ import (
 	"path/filepath"
 	"testing"
 
+	fetchcontent "websearch/pkg/fetch"
+
 	engine "github.com/daidaiJ/go-webfetch"
 )
 
@@ -42,6 +44,7 @@ func TestFetchRequiresBodyNotLength(t *testing.T) {
 		{"title only", &engine.FetchResult{Title: "SPA", Mode: "inline"}, true},
 		{"whitespace", &engine.FetchResult{Title: "SPA", Mode: "inline", Markdown: " \n\t"}, true},
 		{"title and skip navigation", &engine.FetchResult{Title: "Project", Mode: "inline", Markdown: "# Project\n\n[Skip to content](#VPContent)"}, true},
+		{"navigation shell", &engine.FetchResult{Title: "App", Mode: "inline", Markdown: "# App\n\n[Home](/) [Docs](/docs) [Pricing](/pricing) [Login](/login)"}, true},
 		{"short meaningful body", &engine.FetchResult{Title: "Status", Mode: "inline", Markdown: "Open"}, false},
 		{"saved body", &engine.FetchResult{Title: "Article", Mode: "saved_to_file", FilePath: path, TotalChars: 1000}, false},
 	} {
@@ -50,6 +53,9 @@ func TestFetchRequiresBodyNotLength(t *testing.T) {
 			_, err := f.Fetch(context.Background(), "https://example.com/page")
 			if (err != nil) != tt.wantErr {
 				t.Fatalf("error = %v, want error %v", err, tt.wantErr)
+			}
+			if tt.name == "navigation shell" && !fetchcontent.IsLowQuality(err) {
+				t.Fatalf("expected LowQualityError in cause chain, got %v", err)
 			}
 		})
 	}

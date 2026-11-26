@@ -141,18 +141,22 @@ func (b *BaiduAISearchImpl) search(ctx context.Context, query string) ([]core.Se
 	}
 
 	var resp baiduAIResponse
-	key := b.keys.Next()
-	res, err := client.DefaultClient.R().
-		SetContext(ctx).
+	ctx, key, finish, err := b.keys.searchKey(ctx, b.name, query)
+	if err != nil {
+		return nil, err
+	}
+	res, err := client.Request(ctx).
 		SetHeader("X-Appbuilder-Authorization", fmt.Sprintf("Bearer %s", key)).
 		SetBody(req).
 		SetResult(&resp).
 		Post("https://qianfan.baidubce.com/v2/ai_search/chat/completions")
+	finish(res != nil && res.RawResponse != nil)
 	if err != nil {
-		return nil, &KeyError{Key: key, Err: fmt.Errorf("%s, %w", i18n.T("provider.baidu_ai.call_failed"), err)}
+		// 传输层失败与 key 无关（超时/DNS/连接重置），不冷却 key
+		return nil, NewKeyError(KeyErrorTransport, key, fmt.Errorf("%s, %w", i18n.T("provider.baidu_ai.call_failed"), err))
 	}
 	if res.StatusCode() != 200 {
-		return nil, &KeyError{Key: key, Err: errors.New(i18n.T("provider.baidu_ai.bad_status", "Status", res.StatusCode()))}
+		return nil, NewKeyError(keyErrorKindByStatus(res.StatusCode()), key, errors.New(i18n.T("provider.baidu_ai.bad_status", "Status", res.StatusCode())))
 	}
 	if len(resp.References) == 0 && len(resp.Choices) == 0 {
 		return nil, errors.New(i18n.T("provider.baidu_ai.empty_content"))
@@ -208,7 +212,7 @@ func (b *BaiduAISearchImpl) MergeContent(query string, results []core.SearchResu
 	for i := startIdx; i < len(results); i++ {
 		val := results[i]
 		idx := i - startIdx + 1
-		if core.ShowMeta {
+		if core.ShowMetaEnabled() {
 			buf.WriteString(core.FormatMDScore(idx, val.Title, val.Url, val.Engine, core.FormatScore(val.Score), core.FormatDateSource(val.PublishDate, val.DateSource), val.Content))
 		} else {
 			buf.WriteString(core.FormatMD(idx, val.Title, val.Url, val.Content))

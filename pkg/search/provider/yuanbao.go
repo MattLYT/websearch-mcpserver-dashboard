@@ -15,6 +15,7 @@ import (
 	"websearch/pkg/client"
 	"websearch/pkg/i18n"
 	"websearch/pkg/log"
+	"websearch/pkg/quota"
 	"websearch/pkg/search/core"
 )
 
@@ -150,9 +151,6 @@ func (y *YuanbaoSearchImpl) search(ctx context.Context, query, freshness string)
 	if query == "" {
 		return nil, errors.New(i18n.T("provider.yuanbao.query_empty"))
 	}
-	if ok, used := y.budget.Allow(time.Now()); !ok {
-		return nil, errors.New(i18n.T("provider.yuanbao.monthly_limit_reached", "Used", used, "Limit", y.budget.limit))
-	}
 
 	req := yuanbaoSearchRequest{
 		Query:     query,
@@ -163,17 +161,30 @@ func (y *YuanbaoSearchImpl) search(ctx context.Context, query, freshness string)
 		Freshness: freshness,
 	}
 
-	key := y.keys.Next()
+	ctx, key, finish, err := y.keys.searchKey(ctx, y.name, query)
+	if err != nil {
+		return nil, err
+	}
+	if ok, used := y.budget.Allow(time.Now()); !ok {
+		finish(false)
+		if guard := y.keys.searchQuota; guard != nil && guard.service.SearchEnforced(guard.provider) {
+			guard.service.NoteYuanbaoLimit()
+			y.keys.recordQuotaSkip(ctx, query, quota.SkipYuanbaoLimit)
+			return nil, &quota.SkipError{Reason: quota.SkipYuanbaoLimit}
+		}
+		return nil, errors.New(i18n.T("provider.yuanbao.monthly_limit_reached", "Used", used, "Limit", y.budget.limit))
+	}
 	var resp yuanbaoSearchResponse
-	res, err := client.DefaultClient.R().
-		SetContext(ctx).
+	res, err := client.Request(ctx).
 		SetHeader("Authorization", fmt.Sprintf("Bearer %s", key)).
 		SetHeader("Content-Type", "application/json; charset=utf-8").
 		SetBody(req).
 		SetResult(&resp).
 		Post(y.endpoint)
+	finish(res != nil && res.RawResponse != nil)
 	if err != nil {
-		return nil, &KeyError{Key: key, Err: fmt.Errorf("%s: %w", i18n.T("provider.yuanbao.call_failed"), err)}
+		// 传输层失败与 key 无关（超时/DNS/连接重置），不冷却 key
+		return nil, NewKeyError(KeyErrorTransport, key, fmt.Errorf("%s: %w", i18n.T("provider.yuanbao.call_failed"), err))
 	}
 
 	status := res.StatusCode()
@@ -229,7 +240,7 @@ func (y *YuanbaoSearchImpl) MergeContent(query string, results []core.SearchResu
 	buf.Grow(1024 * len(results))
 	buf.WriteString(core.MDSearchHeader(query, len(results)))
 	for i, val := range results {
-		if core.ShowMeta {
+		if core.ShowMetaEnabled() {
 			buf.WriteString(core.FormatMDScore(i+1, val.Title, val.Url, val.Engine, core.FormatScore(val.Score), core.FormatDateSource(val.PublishDate, val.DateSource), val.Content))
 		} else {
 			buf.WriteString(core.FormatMD(i+1, val.Title, val.Url, val.Content))
@@ -281,36 +292,48 @@ func lookbackDaysToYuanbaoFreshness(days int) string {
 
 func yuanbaoAPIErr(key string, status int, code, message string) error {
 	err := errors.New(i18n.T("provider.yuanbao.api_error", "Code", code, "Message", message))
-	if isYuanbaoKeyError(status, code) {
-		return &KeyError{Key: key, Err: err}
+	if kind, ok := yuanbaoKeyErrorKind(status, code); ok {
+		return NewKeyError(kind, key, err)
 	}
 	return err
 }
 
 func yuanbaoStatusErr(key string, status int) error {
 	err := errors.New(i18n.T("provider.yuanbao.bad_status", "Status", status))
-	if isYuanbaoKeyError(status, "") {
-		return &KeyError{Key: key, Err: err}
+	if kind, ok := yuanbaoKeyErrorKind(status, ""); ok {
+		return NewKeyError(kind, key, err)
 	}
 	return err
 }
 
-func isYuanbaoKeyError(status int, code string) bool {
+// yuanbaoKeyErrorKind 把状态码 / envelope 业务码映射为 KeyErrorKind；
+// ok=false 表示与 key 无关（返回裸错误，apipool 不冷却任何 key）。
+// 429 与 ratelimit/quota 类码按 rate_limit 短冷却，401/403 与 unauthorized 类码按 auth 冷却。
+func yuanbaoKeyErrorKind(status int, code string) (KeyErrorKind, bool) {
 	switch status {
-	case 401, 403, 429:
-		return true
+	case 401, 403:
+		return KeyErrorAuth, true
+	case 429:
+		return KeyErrorRateLimit, true
 	}
 	code = strings.ToLower(strings.TrimSpace(code))
 	switch code {
-	case "unauthorizedoperation", "requestlimitexceeded", "authfailure":
-		return true
+	case "unauthorizedoperation", "authfailure":
+		return KeyErrorAuth, true
+	case "requestlimitexceeded":
+		return KeyErrorRateLimit, true
 	}
-	for _, marker := range []string{"unauthorized", "invalidapikey", "invalid_api_key", "ratelimit", "rate_limit", "throttl", "quota"} {
+	for _, marker := range []string{"unauthorized", "invalidapikey", "invalid_api_key"} {
 		if strings.Contains(code, marker) {
-			return true
+			return KeyErrorAuth, true
 		}
 	}
-	return false
+	for _, marker := range []string{"ratelimit", "rate_limit", "throttl", "quota"} {
+		if strings.Contains(code, marker) {
+			return KeyErrorRateLimit, true
+		}
+	}
+	return "", false
 }
 
 // ── 月度调用预算 ──
@@ -332,9 +355,24 @@ type yuanbaoBudget struct {
 	persistOK bool
 }
 
+// The same runtime state file can serve a production adapter and a manual
+// one-shot adapter simultaneously. Share its budget and lock in-process.
+var yuanbaoBudgets sync.Map
+
 func newYuanbaoBudget(limit int, statePath string) *yuanbaoBudget {
-	b := &yuanbaoBudget{limit: limit, statePath: strings.TrimSpace(statePath), persistOK: true}
+	path := strings.TrimSpace(statePath)
+	if path != "" {
+		path = filepath.Clean(path)
+		if existing, ok := yuanbaoBudgets.Load(path); ok {
+			return existing.(*yuanbaoBudget)
+		}
+	}
+	b := &yuanbaoBudget{limit: limit, statePath: path, persistOK: true}
 	b.load(time.Now())
+	if path != "" {
+		existing, _ := yuanbaoBudgets.LoadOrStore(path, b)
+		return existing.(*yuanbaoBudget)
+	}
 	return b
 }
 

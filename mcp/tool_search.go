@@ -9,7 +9,10 @@ import (
 	"sync"
 	"time"
 
+	"websearch/pkg/admission"
 	"websearch/pkg/cache"
+	"websearch/pkg/errcode"
+	fetchcontent "websearch/pkg/fetch"
 	"websearch/pkg/fetch/webfetch"
 	"websearch/pkg/i18n"
 	"websearch/pkg/log"
@@ -29,12 +32,20 @@ import (
 
 // WebSearchWithIntent LLM 启用时的 tool handler。
 func WebSearchWithIntent(ctx context.Context, req *mcp.CallToolRequest, params *SearchParamsWithIntent) (*mcp.CallToolResult, any, error) {
-	return doWebSearch(ctx, req, params.Query, params.Intent, effectiveTimeRangeMonths(params.TimeRange), params.FetchTopN)
+	return doSmartSearch(ctx, req, smartSearchRequest{
+		Query: params.Query, Queries: params.Queries, Intent: params.Intent,
+		TimeRange: params.TimeRange, FetchTopN: params.FetchTopN,
+		Depth: params.Depth, Sources: params.Sources, MaxChars: params.MaxChars,
+	})
 }
 
 // WebSearchNoIntent LLM 未启用时的 tool handler。
 func WebSearchNoIntent(ctx context.Context, req *mcp.CallToolRequest, params *SearchParamsNoIntent) (*mcp.CallToolResult, any, error) {
-	return doWebSearch(ctx, req, params.Query, "", effectiveTimeRangeMonths(params.TimeRange), params.FetchTopN)
+	return doSmartSearch(ctx, req, smartSearchRequest{
+		Query: params.Query, Queries: params.Queries,
+		TimeRange: params.TimeRange, FetchTopN: params.FetchTopN,
+		Depth: params.Depth, Sources: params.Sources, MaxChars: params.MaxChars,
+	})
 }
 
 func effectiveTimeRangeMonths(months *int) int {
@@ -44,10 +55,51 @@ func effectiveTimeRangeMonths(months *int) int {
 	return *months
 }
 
+type webSearchStats struct {
+	engineName  string
+	cacheHit    bool
+	resultCount int
+}
+
+type webSearchOptions struct {
+	maxContentChars int
+	recordEvent     bool
+	stats           *webSearchStats
+	domainFilter    searchcore.DomainFilter
+}
+
+type webSearchOption func(*webSearchOptions)
+
+// withMaxContentChars caps the total Content characters returned by a search.
+func withMaxContentChars(n int) webSearchOption {
+	return func(o *webSearchOptions) { o.maxContentChars = n }
+}
+
+// withoutToolEvent leaves the tool event to a batch wrapper so one MCP call
+// does not inflate the dashboard's tool-call count.
+func withoutToolEvent() webSearchOption {
+	return func(o *webSearchOptions) { o.recordEvent = false }
+}
+
+func withSearchStats(stats *webSearchStats) webSearchOption {
+	return func(o *webSearchOptions) { o.stats = stats }
+}
+
+// withDomainFilter applies a per-request host filter. It is also forwarded via
+// context so the hybrid orchestrator can drop non-matching results before its
+// per-engine truncation; the tool layer re-applies it for non-hybrid engines.
+func withDomainFilter(filter searchcore.DomainFilter) webSearchOption {
+	return func(o *webSearchOptions) { o.domainFilter = filter }
+}
+
 // doWebSearch 通用网页搜索逻辑。
 // timeRangeMonths 控制搜索时间范围（月），默认 3，0 表示不限。
 // 摘要阶段优先流式推送（MCP progress notification），客户端可实时看到生成过程。
-func doWebSearch(ctx context.Context, req *mcp.CallToolRequest, query, intent string, timeRangeMonths int, fetchTopN *int) (result *mcp.CallToolResult, extra any, err error) {
+func doWebSearch(ctx context.Context, req *mcp.CallToolRequest, query, intent string, timeRangeMonths int, fetchTopN *int, options ...webSearchOption) (result *mcp.CallToolResult, extra any, err error) {
+	opts := webSearchOptions{recordEvent: true}
+	for _, apply := range options {
+		apply(&opts)
+	}
 	started := time.Now()
 	engineName := ""
 	cacheHit := false
@@ -58,9 +110,19 @@ func doWebSearch(ctx context.Context, req *mcp.CallToolRequest, query, intent st
 		ctx = telemetry.WithRequestID(ctx, requestID)
 	}
 	defer func() {
-		telemetry.RecordEventContext(ctx, telemetry.Event{Kind: "tool", Tool: "smartsearch", Provider: engineName, Query: query, Success: err == nil, Duration: time.Since(started), CacheHit: cacheHit, ResultCount: resultCount, Error: err, RequestID: requestID, AttemptChain: recentAttemptChain(started, 12)})
-		if !cacheHit && engineName != "" && engineName != "hybrid" && engineName != "apipool" {
+		if opts.stats != nil {
+			opts.stats.engineName, opts.stats.cacheHit, opts.stats.resultCount = engineName, cacheHit, resultCount
+		}
+		// 失败留痕：并发下上游限流会让 smartsearch 成片失败，此前只有遥测
+		// （控制台可见）而日志里查不到，排障只能靠复现。
+		if err != nil {
+			log.ErrorT("log.mcp.smartsearch_failed", "query", query, "engine", engineName, "err", err)
+		}
+		if !cacheHit && errcode.CodeOf(err) != errcode.QuotaSkip && engineName != "" && engineName != "hybrid" && engineName != "apipool" {
 			telemetry.RecordEventContext(ctx, telemetry.Event{Kind: "provider", Provider: engineName, Query: query, Success: err == nil, Duration: time.Since(started), ResultCount: resultCount, Error: err, RequestID: requestID})
+		}
+		if opts.recordEvent {
+			telemetry.RecordEventContext(ctx, telemetry.Event{Kind: "tool", Tool: "smartsearch", Provider: engineName, Query: query, Success: err == nil, Duration: time.Since(started), CacheHit: cacheHit, ResultCount: resultCount, Error: err, RequestID: requestID, AttemptChain: webAttemptChain(ctx, 12)})
 		}
 	}()
 	if searchapi == nil {
@@ -74,8 +136,11 @@ func doWebSearch(ctx context.Context, req *mcp.CallToolRequest, query, intent st
 		return nil, nil, errors.New(i18n.T("tool.search.time_range_invalid"))
 	}
 	lookbackDays := timeRangeMonths * 30
-	cacheQuery := webSearchCacheQuery(query, timeRangeMonths, n)
+	cacheQuery := webSearchCacheQuery(query, timeRangeMonths, n, opts.domainFilter)
 	requestCache := requestSearchCache()
+	if !opts.domainFilter.Empty() {
+		ctx = searchcore.WithDomainFilter(ctx, opts.domainFilter)
+	}
 
 	// ---- 缓存查询 ----
 	if requestCache != nil {
@@ -83,7 +148,7 @@ func doWebSearch(ctx context.Context, req *mcp.CallToolRequest, query, intent st
 		if err != nil {
 			log.ErrorT("log.mcp.cache_query_error_skipping_cache", "err", err)
 		} else if rec != nil && !rec.Academic {
-			if result, ok := finishCachedWebSearch(ctx, rec, hitType, query, intent, cacheQuery, requestCache); ok {
+			if result, ok := finishCachedWebSearch(req, ctx, rec, hitType, query, intent, cacheQuery, requestCache, opts.maxContentChars); ok {
 				cacheHit = true
 				if parsed, parseErr := rec.GetRawResults(); parseErr == nil {
 					resultCount = len(parsed)
@@ -93,13 +158,14 @@ func doWebSearch(ctx context.Context, req *mcp.CallToolRequest, query, intent st
 		}
 		if n > 0 {
 			// n 专用 key 未命中时，用未抽取的缓存补抽，避免把无正文结果当成完整命中
-			rec, hitType, err := requestCache.Lookup(webSearchCacheQuery(query, timeRangeMonths, 0), intent, false)
+			rec, hitType, err := requestCache.Lookup(webSearchCacheQuery(query, timeRangeMonths, 0, opts.domainFilter), intent, false)
 			if err == nil && rec != nil && !rec.Academic && hitType == "query_only" {
 				results, parseErr := rec.GetRawResults()
 				if parseErr == nil && !hasTransientResultFiles(results) {
 					cacheHit = true
 					resultCount = len(results)
 					results = enrichFetchedTopN(ctx, results, n)
+					results = applyContentBudget(results, opts.maxContentChars)
 					// 缓存命中不带诊断：失败清单不写入缓存（与学术搜索同策略）
 					return finishWebSearch(ctx, req, query, intent, cacheQuery, results, nil, 0, cacheProvenance(rec.CreatedAt), requestCache)
 				}
@@ -147,11 +213,27 @@ func doWebSearch(ctx context.Context, req *mcp.CallToolRequest, query, intent st
 			haveDiag = false // 回退改用单引擎，主编排的诊断不再归属本次响应
 			// 回退也失败时，错误信息带上主引擎失败原因，保证空结果可归因
 			if err != nil {
-				return nil, nil, errors.New(i18n.T("tool.search.main_engine_also_failed", "Err", err, "MainErr", mainErr))
+				return nil, nil, errcode.Message(i18n.T("tool.search.main_engine_also_failed", "Err", err, "MainErr", mainErr), errors.Join(err, mainErr))
 			}
 		}
 		if err != nil {
 			return nil, nil, err
+		}
+	}
+
+	if engineName == "baidu_api" && len(results) > 0 && results[0].Engine == "baidu_web" {
+		engineName = "baidu_web"
+	}
+
+	// 域名过滤先于单引擎过滤/截断与 fetch_top_n：被排除的域名不浪费抓取预算，
+	// include 命中的结果也不会被 max_size 先截掉。hybrid 已在编排层按 ctx 过滤，
+	// 这里是幂等兜底（单引擎、回退引擎与历史缓存路径）。
+	if !opts.domainFilter.Empty() {
+		var dropped int
+		results, dropped = searchcore.FilterByDomain(results, opts.domainFilter)
+		if dropped > 0 {
+			diag.AddFilterDrop(searchcore.FilterDropDomain, dropped)
+			haveDiag = true
 		}
 	}
 
@@ -170,6 +252,7 @@ func doWebSearch(ctx context.Context, req *mcp.CallToolRequest, query, intent st
 	}
 
 	results = enrichFetchedTopN(ctx, results, n)
+	results = applyContentBudget(results, opts.maxContentChars)
 	resultCount = len(results)
 	return finishWebSearch(ctx, req, query, intent, cacheQuery, results, responseDiagnostics(diag, haveDiag), cacheTTLForMonths(timeRangeMonths), provenance{retrievedAt: time.Now()}, requestCache)
 }
@@ -234,19 +317,33 @@ func effectiveFetchTopN(param *int) int {
 	return clampFetchTopN(smartSearchConf.FetchTopN)
 }
 
-func webSearchCacheQuery(query string, months, n int) string {
-	// Older keys may contain file notices without structured state; do not reuse them.
+// webSearchCacheQuery 生成网页搜索结果缓存键。域名过滤参与键：不同过滤条件
+// 不能互相复用结果；无过滤时键与旧版保持一致（omitempty 不新增字段）。
+func webSearchCacheQuery(query string, months, n int, filters ...searchcore.DomainFilter) string {
+	filter := searchcore.DomainFilter{}
+	if len(filters) > 0 {
+		filter = filters[0]
+	}
 	key, _ := json.Marshal(struct {
-		Query             string
-		Months, FetchTopN int
-	}{query, months, n})
+		Query          string
+		Months         int
+		FetchTopN      int
+		IncludeDomains []string `json:"IncludeDomains,omitempty"`
+		ExcludeDomains []string `json:"ExcludeDomains,omitempty"`
+	}{
+		Query: query, Months: months, FetchTopN: n,
+		IncludeDomains: filter.Include, ExcludeDomains: filter.Exclude,
+	})
 	return "web:v3:" + string(key)
 }
 
-func finishCachedWebSearch(_ context.Context, rec *cache.CacheRecord, hitType, query, intent, cacheQuery string, requestCache *cache.Cache) (*mcp.CallToolResult, bool) {
+func finishCachedWebSearch(req *mcp.CallToolRequest, _ context.Context, rec *cache.CacheRecord, hitType, query, intent, cacheQuery string, requestCache *cache.Cache, maxContentChars int) (*mcp.CallToolResult, bool) {
 	results, parseErr := rec.GetRawResults()
 	if parseErr == nil && hasTransientResultFiles(results) {
 		return nil, false
+	}
+	if parseErr == nil {
+		results = applyContentBudget(results, maxContentChars)
 	}
 	switch hitType {
 	case "exact_intent":
@@ -257,7 +354,7 @@ func finishCachedWebSearch(_ context.Context, rec *cache.CacheRecord, hitType, q
 			if parseErr == nil {
 				recordSearchHistory(query, results)
 			}
-			return &mcp.CallToolResult{Content: []mcp.Content{&mcp.TextContent{Text: searchcore.ProvenanceHeader(rec.CreatedAt, time.Since(rec.CreatedAt)) + rec.Summary}}}, true
+			return &mcp.CallToolResult{Content: []mcp.Content{&mcp.TextContent{Text: provenanceHeaderForRequest(req, rec.CreatedAt, time.Since(rec.CreatedAt)) + rec.Summary}}}, true
 		}
 		fallthrough
 	case "query_only":
@@ -271,13 +368,13 @@ func finishCachedWebSearch(_ context.Context, rec *cache.CacheRecord, hitType, q
 			return nil, false
 		}
 		// 超限落盘与实时路径共用：缓存命中的大体量渲染结果同样转存临时文件
-		if notice, dumped := dumpSearchResultsIfOversize(results, ret); dumped {
+		if notice, dumped := dumpSearchResultsIfOversize(query, results, ret); dumped {
 			ret = notice
 		}
 		if intent != "" && summarizerInst != nil && rec.Summary == "" {
 			go asyncSummarize(query, cacheQuery, intent, results, requestCache)
 		}
-		return &mcp.CallToolResult{Content: []mcp.Content{&mcp.TextContent{Text: searchcore.ProvenanceHeader(rec.CreatedAt, time.Since(rec.CreatedAt)) + ret}}}, true
+		return &mcp.CallToolResult{Content: []mcp.Content{&mcp.TextContent{Text: provenanceHeaderForRequest(req, rec.CreatedAt, time.Since(rec.CreatedAt)) + ret}}}, true
 	}
 	return nil, false
 }
@@ -320,7 +417,7 @@ func finishWebSearch(ctx context.Context, req *mcp.CallToolRequest, query, inten
 		if sumErr == nil {
 			if requestCache != nil {
 				// 缓存只存干净摘要，失败诊断不落缓存
-				_ = requestCache.Store(cacheQuery, intent, false, results, output, ttl)
+				storeCacheRecord(requestCache, cacheQuery, intent, false, results, output, ttl)
 			}
 			recordSearchHistory(query, results)
 			for i, result := range results {
@@ -328,7 +425,7 @@ func finishWebSearch(ctx context.Context, req *mcp.CallToolRequest, query, inten
 					output += "\n\n" + searchcore.FormatMD(i+1, result.Title, result.Url, result.Content)
 				}
 			}
-			return &mcp.CallToolResult{Content: []mcp.Content{&mcp.TextContent{Text: searchcore.ProvenanceHeader(prov.retrievedAt, prov.cacheAge) + appendDiagnostics(output, diag, len(results))}}}, nil, nil
+			return &mcp.CallToolResult{Content: []mcp.Content{&mcp.TextContent{Text: provenanceHeaderForRequest(req, prov.retrievedAt, prov.cacheAge) + appendDiagnostics(output, diag, len(results))}}}, nil, nil
 		}
 		log.ErrorT("log.mcp.llm_summary_failed_falling_back_to", "sumErr", sumErr)
 	}
@@ -340,13 +437,23 @@ func finishWebSearch(ctx context.Context, req *mcp.CallToolRequest, query, inten
 	recordSearchHistory(query, results)
 	// 超限时保留候选预览，完整结果转存临时文件供 MCP 分段读取；
 	// 缓存仍存原始结果，缓存命中路径按同一规则再落盘
-	if notice, dumped := dumpSearchResultsIfOversize(results, ret); dumped {
+	if notice, dumped := dumpSearchResultsIfOversize(query, results, ret); dumped {
 		ret = notice
 	}
 	if requestCache != nil {
-		_ = requestCache.Store(cacheQuery, intent, false, results, "", ttl)
+		storeCacheRecord(requestCache, cacheQuery, intent, false, results, "", ttl)
 	}
-	return &mcp.CallToolResult{Content: []mcp.Content{&mcp.TextContent{Text: searchcore.ProvenanceHeader(prov.retrievedAt, prov.cacheAge) + appendDiagnostics(ret, diag, len(results))}}}, nil, nil
+	return &mcp.CallToolResult{Content: []mcp.Content{&mcp.TextContent{Text: provenanceHeaderForRequest(req, prov.retrievedAt, prov.cacheAge) + appendDiagnostics(ret, diag, len(results))}}}, nil, nil
+}
+
+// storeCacheRecord 写入缓存：代次作废（Clear 并发）是设计内竞态，静默跳过；
+// 其它写入错误记日志但不影响搜索主链路。
+func storeCacheRecord(requestCache *cache.Cache, key, intent string, academic bool, results []search.SearchResult, summary string, ttl time.Duration) {
+	err := requestCache.Store(key, intent, academic, results, summary, ttl)
+	if err == nil || errors.Is(err, cache.ErrStaleGeneration) {
+		return
+	}
+	log.ErrorT("log.mcp.cache_write_error_ignoring", "err", err)
 }
 
 // recordSearchHistory 把一次成功的 smartsearch 写入本地历史（search_history 启用时）。
@@ -432,10 +539,21 @@ func enrichTopN(ctx context.Context, results []search.SearchResult, n int, fetch
 			if len(strings.TrimSpace(out[i].Content)) >= minContentLenForFetch {
 				return
 			}
+			release, gateErr := admission.Acquire(ctx)
+			if gateErr != nil {
+				// 正文增强是可选项：超预算时保留摘要，不把整次搜索拖成失败。
+				log.WarnT("log.mcp.fetch_top_n_fetch_failed", "u", u, "err", gateErr)
+				return
+			}
+			defer release()
 			body, err := fetch(ctx, u)
 			if err != nil {
 				log.WarnT("log.mcp.fetch_top_n_fetch_failed", "u", u, "err", err)
-				out[i].Content = annotateFetchFailure(out[i].Content, err)
+				if fetchcontent.IsLowQuality(err) {
+					out[i].Content = annotateLowQuality(out[i].Content)
+				} else {
+					out[i].Content = annotateFetchFailure(out[i].Content, err)
+				}
 				return
 			}
 			if strings.TrimSpace(body.text) == "" {
@@ -443,11 +561,30 @@ func enrichTopN(ctx context.Context, results []search.SearchResult, n int, fetch
 				out[i].Content = annotateFetchFailure(out[i].Content, errors.New(i18n.T("tool.search.page_empty_maybe_antibot")))
 				return
 			}
+			if !body.savedToFile {
+				if quality := fetchcontent.AssessContent(body.text); quality.LowQuality() {
+					log.WarnT("log.mcp.fetch_top_n_low_quality", "u", u, "kind", quality.Kind(), "visible_chars", quality.VisibleChars)
+					out[i].Content = annotateLowQuality(out[i].Content)
+					return
+				}
+			}
 			out[i].Content, out[i].ContentSaved = body.text, body.savedToFile
 		}(i, u)
 	}
 	wg.Wait()
 	return out
+}
+
+// annotateLowQuality 页面只返回导航壳或验证页时保留原摘要，明确提示 agent
+// 不要把它当正文；与普通抓取失败区分，避免继续等待或误判为网络故障。
+func annotateLowQuality(snippet string) string {
+	var sb strings.Builder
+	if s := strings.TrimSpace(snippet); s != "" {
+		sb.WriteString(s)
+		sb.WriteString("\n\n")
+	}
+	sb.WriteString(i18n.T("tool.search.fetch_low_quality"))
+	return sb.String()
 }
 
 // annotateFetchFailure 抓取失败时把原因显式标注在结果上，防止 agent 把
@@ -467,9 +604,15 @@ func annotateFetchFailure(snippet string, err error) string {
 }
 
 // isAntiBotFailure 判断抓取错误是否为反爬防护类。
-// webfetch.Fetch 把底层错误分类为人类可读描述（webfetch.go classifyError），这里按关键词识别；
-// 关键词中英并列，文案随语言切换不影响判类。
+// 优先读 webfetch 附带的稳定错误码；未附码的错误（上游原始信息）按中英关键词兜底。
 func isAntiBotFailure(err error) bool {
+	if err == nil {
+		return false
+	}
+	switch errcode.CodeOf(err) {
+	case errcode.Challenge:
+		return true
+	}
 	msg := strings.ToLower(err.Error())
 	for _, kw := range []string{"反爬", "挑战", "验证码", "waf", "captcha", "challenge", "anti-bot", "antibot"} {
 		if strings.Contains(msg, kw) {

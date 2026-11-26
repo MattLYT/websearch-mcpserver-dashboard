@@ -5,6 +5,7 @@ import (
 	"errors"
 	"fmt"
 	"slices"
+	"strconv"
 	"strings"
 	"time"
 
@@ -13,7 +14,6 @@ import (
 	"websearch/pkg/i18n"
 	"websearch/pkg/log"
 	"websearch/pkg/search"
-	searchcore "websearch/pkg/search/core"
 	"websearch/pkg/telemetry"
 )
 
@@ -26,7 +26,7 @@ import (
 // academicsearch 工具：handler、学术搜索与结果合并。
 // AcademicSearchHandler 学术搜索 tool handler。
 func AcademicSearchHandler(ctx context.Context, req *mcp.CallToolRequest, params *AcademicSearchParams) (*mcp.CallToolResult, any, error) {
-	return doAcademicSearch(ctx, params.Query, params.Engines, params.TimeRange, params.Page)
+	return doAcademicSearchWithRequest(ctx, req, params.Query, params.Engines, params.TimeRange, params.Page)
 }
 
 // doWebSearch 通用网页搜索逻辑。
@@ -34,6 +34,12 @@ func AcademicSearchHandler(ctx context.Context, req *mcp.CallToolRequest, params
 
 // doAcademicSearch 学术搜索逻辑。
 func doAcademicSearch(ctx context.Context, query string, engines []string, timeRange string, page int) (result *mcp.CallToolResult, extra any, err error) {
+	return doAcademicSearchWithRequest(ctx, nil, query, engines, timeRange, page)
+}
+
+// doAcademicSearchWithRequest 携带原始工具请求，用于按 MCP 会话压缩
+// 重复的 provenance 提示；测试与内部调用可传 nil。
+func doAcademicSearchWithRequest(ctx context.Context, req *mcp.CallToolRequest, query string, engines []string, timeRange string, page int) (result *mcp.CallToolResult, extra any, err error) {
 	started := time.Now()
 	requestID := telemetry.RequestID(ctx)
 	if requestID == "" {
@@ -48,10 +54,15 @@ func doAcademicSearch(ctx context.Context, query string, engines []string, timeR
 	if academicSearcher == nil {
 		return nil, nil, errors.New(i18n.T("tool.academic.disabled"))
 	}
+	if page <= 0 {
+		page = 1
+	}
 
 	// ---- 缓存查询 ----
-	enginesKey := strings.Join(engines, ",")
-	cacheKey := query + "|" + timeRange + "|" + enginesKey
+	// page 必须进键（B7）：否则 page>=2 会命中第一页的缓存记录，分页静默退化。
+	// Lookup 与 Store 必须共用同一个键构造函数。省略 / 非正页码与适配器
+	// 的 clamp（<=0 → 1）对齐，避免 MCP 缺省 page=0 与真实检索 page=1 各写各的键。
+	cacheKey := academicCacheKey(query, timeRange, engines, page)
 	requestCache := requestSearchCache()
 	if requestCache != nil {
 		rec, hitType, err := requestCache.Lookup(cacheKey, "", true)
@@ -66,7 +77,7 @@ func doAcademicSearch(ctx context.Context, query string, engines []string, timeR
 				ret, mergeErr := formatAcademicResults(query, search.AcademicSearchResult{Results: results})
 				if mergeErr == nil {
 					// 缓存命中：retrieved_at 为原检索时间，附带 cache_age_seconds
-					ret = searchcore.ProvenanceHeader(rec.CreatedAt, time.Since(rec.CreatedAt)) + ret
+					ret = provenanceHeaderForRequest(req, rec.CreatedAt, time.Since(rec.CreatedAt)) + ret
 					return &mcp.CallToolResult{Content: []mcp.Content{&mcp.TextContent{Text: ret}}, StructuredContent: map[string]any{"results": results}}, nil, nil
 				}
 			}
@@ -118,10 +129,22 @@ func doAcademicSearch(ctx context.Context, query string, engines []string, timeR
 	if requestCache != nil {
 		// 逐引擎错误不写入缓存（Store 仍只存干净结果），命中路径展示的是上次结果；
 		// TTL 按 freshness 分桶：day → 1h、week → 6h、month 及其它 → 24h/默认
-		_ = requestCache.Store(cacheKey, "", true, res.Results, "", cache.TTLForFreshness(timeRange))
+		if storeErr := requestCache.Store(cacheKey, "", true, res.Results, "", cache.TTLForFreshness(timeRange)); storeErr != nil && !errors.Is(storeErr, cache.ErrStaleGeneration) {
+			log.ErrorT("log.mcp.cache_write_error_ignoring", "err", storeErr)
+		}
 	}
-	ret = searchcore.ProvenanceHeader(time.Now(), 0) + ret
+	ret = provenanceHeaderForRequest(req, time.Now(), 0) + ret
 	return &mcp.CallToolResult{Content: []mcp.Content{&mcp.TextContent{Text: ret}}, StructuredContent: map[string]any{"results": res.Results}}, nil, nil
+}
+
+// academicCacheKey 学术搜索的缓存键：query|timeRange|engines|page。
+// page 必须参与（B7）：缺页码会让 page>=2 在 TTL 内命中第一页记录，分页静默退化。
+// engines 顺序保持调用方给定的顺序，不排序：引擎组合顺序本身是检索语义的一部分。
+func academicCacheKey(query, timeRange string, engines []string, page int) string {
+	if page <= 0 {
+		page = 1
+	}
+	return query + "|" + timeRange + "|" + strings.Join(engines, ",") + "|page=" + strconv.Itoa(page)
 }
 
 // academicProviderErrorsFromError extracts the adapter's "engine: message"

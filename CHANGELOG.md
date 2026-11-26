@@ -2,6 +2,157 @@
 
 [English](CHANGELOG.en.md) | [中文](CHANGELOG.md)
 
+## Unreleased
+
+### 新增
+
+- **并发准入与瘦虚机预设**：新增 `limits`（默认 4 个并发 `tools/call`、12 个并发出站请求、满额排队 2 s）。准入用带缓冲 channel 的闸门实现，超出预算的调用直接返回“服务繁忙”，不再把 goroutine、socket 与页缓冲堆进进程；异步路径（引擎扇出、`fetch_top_n`、批量 `cleanfetch`）共享同一出站闸门。新增 `config.slim.yaml`（2C2G / 2C4G）与 `/metrics` 的 `websearch_admission_*` 指标。实测见 `docs/installation.md`「瘦虚机部署」。
+- **内存回收策略 `memory`**：`off`（默认，沿用 Go 默认）/ `balanced`（GOGC=75，空闲 60 s 归还）/ `aggressive`（GOGC=40，空闲 10 s、堆 >4 MB 即 `debug.FreeOSMemory`），可选 `limit_mb` 设置软内存上限。重载 95 KB 页面后实测：`off` 停留在 43.9 MB，`aggressive` 20–35 s 回落到 37.7 MB；`/metrics` 新增 `websearch_memory_policy` 与 `websearch_memory_free_os_total`。
+- **apipool 的 mcphub 后备补充源**：`apipool.mcphub_fallback: true` 把 `mcp_hub` 托管 MCP 级联追加在已配置供应商之后、`baidu_web` 之前，无 Key 也能提供额外匿名用量；也可在 `apipool.engines` 里显式写 `mcphub` 自行决定位置。`apipool.mcphub_dedupe`（默认 true）跳过与 apipool 已启用供应商同源的托管 server（anysearch / exa），避免同一出口 IP 被两条链路叠加限流。
+
+- **smartsearch 域名过滤参数**：新增 `include_domains` / `exclude_domains`（各最多 20 条），按结果 URL 的 host 做含子域匹配，支持裸域名、`*.` 前缀与完整 URL，排除优先。过滤在 hybrid 单引擎截断与 `fetch_top_n` 抓取之前执行，被排除的 URL 不消耗抓取预算；缓存键包含归一化名单，不同过滤条件互不复用；学术-only 请求显式传域名过滤会报错。
+- **搜索质量调优基准**：`bench/tuning` 受开源项目 `fangchenghao/dsh-web-search` 的公开基准启发，沿用其 MIT 许可回放集（20 条中英 query + 5 引擎真实快照），新增 `searchbench` 离线 sweep：RRF K、词汇对齐、共识/权威/新鲜度/域名品质/稀有词倍率、阈值、MMR、引擎权重逐项输出 P@8 / R@8 / MRR@8、配对 bootstrap 95% CI 与逐 query W/L/T。实测默认配置在这批数据上保持稳定，唯一显著效果是关闭权威性加分明显变差（ΔMRR -0.1775，95% CI [-0.3417, -0.0258]）；结论、运行方式与“用户自有历史数据调优”设计见 `docs/search-quality.md`。评分管线内部增加 `enhance.Options` 参数化入口，生产默认值不变。
+- **搜索结果溯源头按会话压缩**：首次调用保留完整 `retrieved_at` / `usage_note`，同一 MCP 会话的后续新结果省略重复头，缓存命中只显示 `cache_age_seconds`；无会话场景输出紧凑时间戳，避免多轮调用反复占用上下文。
+- **正文质量门控与抓取回退**：`pkg/fetch` 新增 markdown 质量画像（人机验证页、导航/链接壳），`cleanfetch` 的远端、本地 webfetch 与 Jina 命中低质量正文时继续沿回退链尝试；`fetch_top_n` 遇到低质量抓取保留原 snippet 并追加提示，不再用空壳覆盖可用摘要。批量抓取按归一化 URL 去重。
+- **真实引擎解析快照**：Bing 补 2026-11-19 真实 SERP 快照；DDG 补同日真实结果页快照，覆盖选择器、`uddg` 重定向解码与摘要提取。DDG 出口间歇性返回 HTTP 202 验证页时保留合成 fixture，复采方法见 `pkg/search/engine/ddg/testdata/README.md`。
+- **`/metrics` 业务计数改为进程内聚合**：工具/供应商请求、成功失败、缓存命中与延迟分桶由进程内计数器维护，抓取时不再回读 SQLite；控制台关闭时业务计数仍输出，`websearch_telemetry_enabled` 只表示持久化遥测是否启用。
+- **搜狗与 Mojeek 零 Key 网页引擎（默认关闭）**：搜狗（`sogou.enabled`）解析 `div.rb` / `div.vrwrap`，`/link?url=` 优先取 `data-url` 真实目标，跳转 `antispider` 或验证码页按该引擎反爬失败透传；Mojeek（`mojeek.enabled`）解析独立英文索引，页面下发 altcha PoW 时按 PBKDF2/SHA-256 前缀碰撞在进程内求解并缓存 `chllg`，过期或挑战复发时失效缓存、下次请求重新求解。两者均接入 `engine` / `hybrid` / `mcphub` 引擎池、控制中心来源表与能力资源，限流默认分别为 2/s·30/min 与 1/s·20/min
+- **搜索结果预算改为排名优先**：`max_chars` / `depth=deep` 与 `inline_max_chars` 超限时按结果顺序分配正文，排名靠前的结果优先保留完整正文，尾部条目只留标题/URL/摘录并标注“正文已省略”；完整渲染仍写入 `fetchdata/search-*.md` 并返回 `result_ref`，固定骨架本身已超上限时回退整单预览。
+- **cleanfetch 站点特判扩展**：StackExchange 问题页走 API v2.3（Markdown 正文、已采纳回答优先、最多 5 个回答/30 条评论），Wikipedia `/wiki/` 条目走 MediaWiki extract API，arXiv `/abs/` 与 `/html/` 走 export API（标题/作者/摘要/分类/DOI）；专用 API 失败自动回落 webfetch → Jina Reader 链，`/pdf/` 仍走 PDF 解析分支。
+- **权威评分补数据/统计意图（可配置）**：查询命中 GDP、人口、普查、统计、指标、数据集等信号时，`.gov`、`.gov.cn`、世界银行、IMF、OECD 等官方一手源获得额外权威加分；非数据查询不受影响。`smartsearch.primary_source_boost` 默认 true，显式设 false 可关闭该分支。
+
+### 变更
+
+- **正文预算语义**：`max_chars` 从“按条均分”改为“按排名分配、每条保底 200 字符”；`inline_max_chars` 超限时不再整单只给预览，排名靠前的结果正文继续保留在响应内。无配置变更。
+
+- **进程内并发默认受限**：未显式配置 `limits` 时也会按 4 / 12 / 2000 ms 的默认值准入；需要旧的“来者不拒”行为可显式设 `limits.max_inflight: -1` 与 `limits.max_outbound: -1`。
+- **`max_retries` 默认值 3 → 1**：上游 webfetch 自身会对 429/502/503 与传输错误重试，旧默认值会把尝试次数放大到 4 次、最坏等待约 11.5 秒；示例配置与文档同步说明语义。
+- **HEAD 预检复用连接池**：直连路径缓存 HEAD client 并复用 keep-alive，减少每个 URL 新建 TCP/TLS；代理路径继续逐请求固定目标 IP，保留 SSRF 防护。
+
+### 修复
+
+- **AnySearch 402 配额与凭据防泄漏**：HTTP 402 按配额耗尽处理（`KeyErrorQuota`，单个 Key 冷却 30 分钟，apipool 自动换 Key；匿名档返回可操作提示），不再把已耗尽的 Key 反复打上游；AnySearch envelope 错误只保留 code/request_id，不转发上游 message；mcphub 错误文本与遥测摘要统一脱敏 `as_sk_`、`api_key=`、`password=`、`username=` 等形态，避免 402 body 中的凭据进入日志或控制台。
+- `cleanfetch` 远端抓取只返回标题或跳转导航时，继续尝试已有回退链，避免把空壳当正文；短小的有效正文仍正常返回，无需新增参数或配置。（来自 PR [#33](https://github.com/daidaiJ/websearch-mcpserver/pull/33)，作者 [@MattLYT](https://github.com/MattLYT)）
+- **Windows 系统代理探测改用安全 DLL 加载**：`wininet.dll` 既不在 KnownDLLs 也不在 Go 的 sysdll 白名单内，`syscall.NewLazyDLL` 会按默认搜索顺序解析，exe 同目录放同名 DLL 即可劫持（实测可命中伪造副本）。改用 `windows.NewLazySystemDLL`（`LOAD_LIBRARY_SEARCH_SYSTEM32`）后只从 System32 加载；`golang.org/x/sys` 本就在依赖树内，二进制体积无变化
+- **反爬响应不再伪装成解析错误/零结果**：百度 `antiFlag=1` 直接返回带 `message` 的拦截错误，重定向到 wappass/seccaptcha 或返回 HTML 的响应在 JSON 解析前按反爬拦截报错；Google Scholar 跟随 302 落到 `/sgsync` 的 `Verifying...` 挑战页时返回明确的 JS challenge 错误，而不是空结果；集成测试门控把 `invalid character '<'` 等 HTML 解析失败统一归为 blocked 场景，GitHub 匿名配额耗尽的 HTTP 403 归为 rate_limited 场景。
+
+## v3.10.7 — 2026-11-14（PDF 本地解析加固与可选 PDFium 后端、搜索质量闭环、CI/分发改进）
+
+> 致谢：本批 PDF 改动来自 [@MattLYT](https://github.com/MattLYT)（Matt.Li）的 PR [#30](https://github.com/daidaiJ/websearch-mcpserver/pull/30) 与 PR [#31](https://github.com/daidaiJ/websearch-mcpserver/pull/31)；原提交保留其署名，后续提交仅为吸收后的适配。
+
+### 新增
+
+- **实验性 PDFium 动态库文本后端（可选）**：`pdf_parser.pdfium` 省略 `enabled` 时自动检测 exe 目录、配置目录及其 `third_party/pdfium/<架构>/` 下的 `pdfium.dll`（Windows）/ `libpdfium.so`（Linux）/ `libpdfium.dylib`（macOS），库存在才按需加载；平台整包通过 `third_party/pdfium/fetch.sh` 下载固定 `chromium/8152` 并按架构随 zip/tar.gz 分发，GHCR 镜像（`/app/third_party/pdfium/linux-{x64,arm64}/`）、MCP Registry `.mcpb`（`server/third_party/pdfium/<架构>/`）与 npm 平台包（`bin/third_party/pdfium/<架构>/`）也随附同一份固定版本；`mode: fallback`（默认）在 ledongthuc 失败后先试一次 PDFium，再进入 guard/MinerU 链路，`mode: primary` 可把 PDFium 设为本地默认后端。主程序保持纯 Go / 无 CGO / MIT，库缺失或加载失败自动回退；调用在进程内串行，C 层崩溃无法被 Go recover（生产建议 worker 隔离）。选型与 34 条病态输入数据见 `docs/pdf-parser.md`；Linux `libpdfium.so` 已在 WSL（Ubuntu 22.04）实测通过
+- **本地 PDF 精准归档与断点复用**（PR #31，@MattLYT）：配置 MinerU Token 后，本地 `pdf_parser` 默认以整本为目标，按单次预算分批接续；Markdown、图片、原始 ZIP 与页码记录保存在 PDF 旁同名 `.mineru/`。支持重启后续跑、重叠页去重、源文件更新后成功才替换自动生成文件、用户自放资料保留；目标目录不可写时上传前报错，可用 `output_dir` 指定。远程 PDF 与无 Token 的本地文本提取保持原路线
+- **MCP `initialize` 下发工具选择 instructions**：服务端在 `ServerOptions.Instructions` 中返回一段中英双语的选择纪律（smartsearch 发现来源、cleanfetch 读正文、academicsearch 查论文、file_search 查本地文件、search_history 查历史），并说明参数默认值与作用域；调用方显式设置 `Instructions` 时尊重其值。此前该字段为空，客户端无法把工具分工并入系统提示
+- **离线检索质量评测集 `bench/quality`**：20 条中英固定 fixture（各 2 个预期域名 + 4 个干扰项，按两引擎不同排名回放），输出逐 case 的 P@8 / R@8 / MRR@8 与聚合均值；断言命中数与首个相关结果排名，聚合门槛用于拦截评分权重/阈值退化。零网络依赖、随 `go test ./...` 运行
+- **稳定错误码 `pkg/errcode`**：`timeout` / `rate_limit` / `challenge` / `blocked` / `access_denied` / `parse` / `no_result` / `network` / `off_topic`；支持 `errors.As` 穿透包装，并可用 `Message` 替换展示文案而保留原始错误链
+- **smartsearch 增加批量、深度、来源与上下文预算参数**：`queries` 最多 5 条（与 `query` 互斥，逐条独立检索、分节返回，单条失败不影响其它；批量只记一条 tool 事件）；`depth` 支持 `fast` / `balanced` / `deep`（deep 默认抓前 3 条正文并启用 24000 字符预算，显式 `fetch_top_n` / `max_chars` 优先）；`sources` 支持 `web` / `academic`（可同时指定，academic 走现有学术缓存与逐引擎错误）；`max_chars` 为所有结果共享的正文总预算，按条均分，超出时截断并提示用 cleanfetch 读全文
+- **cleanfetch 的 `result_ref` 不再重复正文**：此前同一份分页 JSON 同时写入文本内容与 `structuredContent`，大页面等于传输两遍；现在只保留文本 JSON，客户端按 `content` 读取
+- **README 接入形态对比图与 npm 发布文档**：中英 README 补充 stdio 与 HTTP daemon 两种接入形态对比图；`docs/npm` 记录 Trusted Publishing 首次验证与批量配置方法
+
+### 变更
+
+- **有 Token 时本地 PDF 走精准归档、不再先抽文本**：关闭 `mineru_ocr` 也不禁止精准上传。省略 `pages` 时本地归档目标为整本，不再受 `max_pages`（默认 20）截断；该上限仍约束远程 PDF 与无 Token 的文本提取。`pdf_parser` 新增 `output_dir`
+- **`/metrics` 增加进程内指标**：始终输出在飞 HTTP 请求数、进程 uptime、goroutine 数、堆分配字节与 `websearch_telemetry_enabled`；控制中心启用时再追加原有工具/供应商聚合。控制台关闭时端点从 503 改为 200，仅省略遥测序列，避免监控在关闭控制台后整段失明
+- **provider Key 池改为命名结构体 `mode.ProviderPools`**：`BuildApipoolMode` / `BuildHybridMode` 由 8–9 个同类型 `*KeyPool` 位置参数改为按供应商命名的字段，新增供应商不会再因参数错位而静默接错池
+- **`core.ShowMeta` 改为原子访问**：由包级 bool 改为 `atomic.Bool` + `SetShowMeta` / `ShowMetaEnabled`，消除并发读取全局配置值的数据竞争
+- **`depth` / `max_chars` / `fetch_top_n` 的作用域显式化**：三者只塑造 web 分节的正文；`sources` 仅请求 `academic` 时显式传这三个参数会返回错误，避免参数被静默忽略。同时请求 web 与 academic 时，学术分节按自身默认返回；工具描述与 server instructions 同步写明这一边界
+- **文档与解析契约**：澄清 TLS 指纹作用域与 Go 模块嵌入边界；补 Bing / DDG HTML 解析契约 fixture；同步搜索质量闭环的开发者落点
+
+### 修复
+
+- **本地 PDF 解析加 recover / 超时 / 堆预算，畸形输入升 MinerU**：`ledongthuc/pdf` 对内嵌图、缺操作数、循环页树等仍会 panic 或挂死；守卫在独立 goroutine 里跑本地库，捕获 panic，默认 30s 截止，堆增长超 64 MiB 中止。有 Token 时改走 MinerU 精准归档（`ParseLocalArchive`），无 Token 返回 `parse` 错误。扫描件无文本仍走原 OCR 路径。回归覆盖 stub 的 panic/挂起，以及上游 issue/PR 的合成病态 PDF（BI/EI、空 TJ、负 startxref、超大 `/Size`、循环 `/Kids` 等）
+- **PDF 文本解析无限扩容**（PR #30，@MattLYT）：升级 `ledongthuc/pdf`，纳入上游 EOF 退出与跨内容流连续解析修复。内容流在数组闭合前结束、或合法数组跨内容流时，旧解析器会反复追加 EOF 直至耗尽内存。回归测试覆盖 `Fetch` 与 `FetchPDFWithPages`，子进程设 64 MiB 堆增长保护与 5 秒超时
+- **初始化失败不再以 panic 终止 CLI / daemon**：`ServerOption` 改为返回 error，`Init` 逐项传播，搜索引擎、缓存命名空间与缓存构造失败沿 `Run` / `cmd/cli` 返回，由入口打印「failed to start server」等提示，不再直接抛堆栈；`Handler` 嵌入路径仍按文档 fail-fast panic。新增 3 条 `tool.init.*` 中英文案
+- **错误判类不再依赖本地化文案**：`core.ClassifyFailure`、`telemetry.ClassifyErrorKind`、`mcp.isAntiBotFailure` 三处此前按中英关键词匹配，切换语言或改文案就会漂移。现在优先读取 `pkg/errcode` 的稳定错误码（`antirobot` 本端限流哨兵、`provider.KeyError`、`webfetch` 的 WAF/超时/空壳分类均已附码），未知错误继续回落关键词，兼容尚未接码的上游错误
+- **百度 API 回退双失败保留主备两侧原因**：`adapter/baidu_fallback.go` 此前主引擎失败后直接返回回退结果，回退再失败时只剩回退错误。现在用 `errcode.Message` 组合两侧原因，`errors.Is` 仍可命中任一原始错误
+- **googlenews / wikipedia 补齐 `ContextEngine`**：两个引擎此前不接收请求 ctx，编排层软超时后请求仍会跑完。现在 `SearchContext` 用 `NewRequestWithContext` 及时中止，`Search` 委托到同一实现
+- **托管 MCP 上游改用 agent 的真实 User-Agent**：`mcphub` 调用 Parallel / AnySearch / Exa / Firecrawl 时，此前固定发内置 Chrome UA，入站 MCP 客户端的 UA 完全不下发。现在透传入站 `tools/call` 请求的 `User-Agent`（agent 宿主身份），stdio、后台任务或非法/超长 UA 回退内置桌面 UA；上游看到的不再是统一的浏览器伪装
+- **CI 构建缓存不再冻结（`-fuzz` 插桩重编）**：`setup-go` 内置缓存命中 primary key 后不再回写，`~/.cache/go-build` 冻结在首次构建，导致 `-fuzz` 所需的覆盖率插桩二进制每次运行从零重编（实测约 70 秒，约占该步 105 秒的三分之二）。`ci.yml` 关闭内置缓存，改为显式恢复：模块缓存沿用 `go-module-cache.yml` 的路径与键（只恢复、不重复上传），构建缓存改用滚动键 `go-build-<os>-<hash(go.sum)>-<run_number>` + 前缀回退，仅 master 推送回写、PR 只读恢复
+- **Docker 缓存后端改为镜像仓库**：`type=gha` 在本仓库从未命中——该工作流只由 tag 触发，而 gha 缓存按 ref 隔离、tag 之间互不可见（master 不构建镜像），实测连续三个 tag 导入的 cache manifest 各不相同、`CACHED` 零出现，同时 69 个 buildkit 条目白占约 2.4GB 缓存配额。改用 `type=registry` 指向 `ghcr.io/<repo>:buildcache`，跨 tag 共享且不占 Actions 缓存配额
+- **纯文档推送不再跑全量构建**：`ci.yml` 的 `push` / `pull_request` 增加共享的 `paths-ignore`（YAML 锚点），用宽通配而非逐文件白名单——`**.md` / `**.MD`、`docs/**`、`skills/**`，加仓库根目录的 `*.png` / `*.svg` / `*.jpg` / `*.jpeg` / `*.gif` / `*.webp` / `*.txt`，新增文档目录或根目录配图都不必再改清单。只有全部改动路径都命中才跳过，混合提交照常触发。图片只忽略根目录（`*` 不跨目录）：`cmd/assets/*.ico` 与 `pkg/dashboard/web/logo-*.png` 是 `go:embed` 的编译输入，加 `**/*.png` 会让改图标不重编二进制
+- **npm 发布 OIDC 增加排障模式**：`npm-plugin.yml` 的 `workflow_dispatch` 增加 `verbose` 开关，设置 `NPM_CONFIG_LOGLEVEL=verbose` 并解码打印 OIDC claims（`sub` / `workflow_ref` / `job_workflow_ref` / `environment` 等，不打印 token），用于核对 npm 侧 Trusted Publishing 绑定
+
+### 移除
+
+- **移除 `/searxng/search` 兼容端点**：该端点只实现 SearXNG JSON 子集（仅读取 `q`，不支持 `engines` / `pageno` / 非 JSON `format`），与 MCP 的 `smartsearch` / `cleanfetch` 重复且实际使用面为零。删除 `searxng/` 包、路由注册与仅为它存在的 `mcp.GetSearchGroup`，同步清理 `log.searxng.*` 文案、配置样例的鉴权注释与全部文档/图源引用。**破坏性变更**：依赖该端点的客户端需改用 MCP 端点或自行适配
+
+## v3.10.6 — 2026-11-07（新增 npm 分发方式、安装与配置引导、后续改进参考）
+
+> 纯分发链路与文档版本，**不含 Go 代码改动**；同时用于完成 npm Trusted Publisher 的首次 OIDC 验证。本次不发 MCP Registry。
+
+### 新增：npm / dsh 插件分发
+
+- **一组 6 个 npm 包**：`dsh-websearch-mcpserver`（DeepSeek Harness 的 config-only Cordis bundle）、`websearch-mcp-cli`（通用 MCP 客户端的 stdio 壳）、4 个按 `os` / `cpu` 限定的平台二进制包。Go 单二进制随平台子包分发，Node 侧只有一个启动 shim；**无 postinstall、无运行时下载、无需 API Key**，绕开 pnpm 10+ 的 `allowBuilds` 门禁
+- **发布矩阵与既有约定对称**：普通 `vX.Y.Z` tag 只发 Release + GHCR，产物就绪后另打 `vX.Y.Z-npm` 发 npm（与 `vX.Y.Z-registry` 发 MCP Registry 同节奏），不重编译、不建 Release、不推镜像；版本一律取 base tag，`publish.sh` 按「4 平台包 → cli → bundle」顺序发布并逐个校验 Release 的 `.sha256`
+- **Trusted Publishing（OIDC）**：`npm-plugin.yml` 由自身接 `-npm` tag 与手动 dispatch，Node 24 + npm 11 + `id-token: write` + `environment: PANDA`，npm CLI 现场换取短期凭据并自动生成 provenance；仓库与 CI 不再保存任何长期 npm token
+- **CI 护栏**：PR 上的 `npm-plugin-check` 跑结构检查、凭据扫描与占位二进制 dry-run pack；新增 OIDC 发布契约校验，防止把链路改回 `workflow_call` 或重新注入长期 token——npm 校验的是「调用方」工作流文件名，经 `release.yml` 复用会身份失配
+
+### 文档：安装与个性化配置引导
+
+- README / installation 中英四份补齐 npm 安装方式（`dsh plugin --profile web add ...`、`npm i -g websearch-mcp-cli`、`mcpServers` 片段），并说明非 web profile、平台矩阵、校验和与权限边界
+- **强调「装完只是能跑」**：零配置只跑 `mode: engine`，拿不到零 Key 托管 MCP 级联、多供应商 Key 池、学术源权重、抓取回退、代理适配与结果预算；给出「自己读 HUMAN_GUIDE / configuration」与「让 agent 代读」两条路径
+- **agent 提示词自包含**：从 GitHub 网页直接复制也不会出现「本项目」指代不明——写明仓库地址、`git clone --depth 1` 与三个 raw 文档链接、配置文件的本机绝对路径，并要求最后回报 `WEBSEARCH_MCP_CONFIG` 该设什么、怎么确认生效
+- **校正过期口径**：roadmap 的 D8 / T2 状态（`ShowMeta` 已原子化、`bing` / `ddg` 已有解析 fixture）与 `/metrics` 未启用 503（改为进程内指标常开），README 同步 `/metrics` 的常开与追加关系
+
+### 后续改进参考
+
+- `docs/optimization-roadmap.md` 新增「DSH 生态调研衍生的改进参考（2026-11-07）」D1–D8：离线检索质量评测集（与 T2 合并）、失败模型哨兵化 + 命名错误码、共享 per-request 预算与 abort 传播、citation ID / 证据包、server instructions、垂直源窄查、配置分层与热重载、实时指标与显式 DI；同时写明不跟的方向（本地大模型与浏览器池、10+ 工具面、PTC 全套）
+- 清单来自 dsh 插件市场与开源搜索 MCP 的横向评估（对标 `@fffangchenghao/dsh-web-search`、`dsh-free-search`、Wigolo），**均未拍板**；与既有 Q/T/E 系列有重叠，立项前先对齐。原始草稿在 `docs/plans/`，按 `.gitignore` 不入库，roadmap 顶部改为指向入库的 D 系列，避免 clone 后死链
+
+### 修复
+
+- **CI 弃用告警**：`npm-plugin.yml` 的 `checkout` / `setup-node` 升到 v6，消除 Node 24 runner 上「Node.js 20 is deprecated」的强制迁移告警
+- **发布日志口径**：正式版本不再显式传 `--tag`（OIDC 下改 dist-tag 需额外授权），OIDC 下由 npm 自动生成 provenance，`dry-run` 输出与实际发布参数保持一致
+
+## v3.10.5 — 2026-11-07（状态机原子性：并发冷却、Key 分类、软超时副作用）
+
+> PR [#29](https://github.com/daidaiJ/websearch-mcpserver/pull/29)。本次不发 MCP Registry。
+
+### 变更
+
+- **MMR 的 `target_count` 缺省值改为跟随 `max_size`**：`smartsearch.mmr.target_count: 0`（缺省）此前表示「对全部结果做重排」，而超出 `max_size` 的尾部随后必被截断丢弃，等于白做一轮二次方贪心选择。现在缺省取 `max_size` 为上限，`max_size` 不限时仍重排全部（旧语义）；显式配置 `target_count` 的行为不变。MMR 贪心选择具有前缀性（选前 k 项与对全量选择后的前 k 项相同），输出内容不变，只省掉无用工作
+- **URL 归一化统一为一套语义**：评分增强的跨引擎去重键（`enhance.normalizeURLKey`）改为委托 `core.NormalizeURL`，与去重主链路一致——现在同样剥离 `utm_*`/`fbclid`/`gclid`/`ref`/`spm` 追踪参数并排序查询参数。行为收紧点：跨 scheme / `www.` 的变体不再合并（与 `core` 键一致）
+
+### 修复
+
+- **并发状态迁移的原子性（P0）**：会话轮换、冷却档位升级、成功清理三处状态迁移此前跨锁边界「读出来-判断-写回」，并发搜索下可复现真实竞争。现在轮换（计数 + 判定 + `client`/UA 重写）整体入锁、请求取用同一临界区的会话快照；冷却档位计算收敛为纯函数 `antirobot.NextCooldownDuration`，读写在同一临界区完成；成功路径引入状态代次快照，只在「本次请求期间没有并发请求进入冷却或记录失败」时才清理对应状态。`ddg`/`baidu`/`bing`/`google`/`so360`/`arxiv` 六处受影响
+- **传输层瞬断不再冻结 API Key 30 分钟（P0）**：`KeyError` 此前同时表达「key 坏了」与「这次调用失败了」，`apipool` 只要命中就 `MarkInvalid` 30 分钟——单 Key 供应商一次网络抖动即 30 分钟不可用。现在 `KeyError` 带显式分类（`auth` / `rate_limit` / `transport` / `content`），`apipool` 按分类查表：鉴权失败冷却该 key，限流短冷却（5 分钟），传输层与内容类失败不冷却任何 key 且立即级联下一供应商
+- **全部 Key 失效时不再下发已知失效的 Key**：`KeyPool.Next()` 在池内全部冷却时返回空串，新增 `NextUsable()` 返回是否取到；8 个供应商与 mcphub 均改为「取不到即上报明确错误」，不再拿着已被冷却的 key 去打一次必然被拒的请求
+- **删除并发下会标错 key 的 `MarkLastInvalid`**：该方法标记的是「池级最近返回的 key」而非「本请求实际使用的 key」，并发下会误冻好 key、放过坏 key（代码注释早已自认非并发安全）。已整体删除，兜底路径改为按 `KeyError` 分类处理
+- **软超时放弃后不再改状态（P1）**：编排层对超时引擎放弃等待后，引擎的 goroutine 仍继续推进冷却与会话状态，导致观测层记「超时失败」而上游记「成功」。新增 `antirobot.ContextEngine` 可选接口（`ddg`/`baidu`/`bing`/`google`/`so360`/`arxiv`/`github` 实现），ctx 取消后请求立即中止，且被放弃的调用不再推进冷却 / 会话轮换 / 退避状态；前置退避等待也改为可被 ctx 取消
+- **重复 `stop` 不再重复触发关闭（P1）**：`refcount` 的「检查 + 更新」改为锁内完成并按饱和处理，只有真正的 `1 → 0` 迁移才发关闭信号——此前计数已为 0 时再 `-1`（脚本重试、客户端重复 stop）会每次都重发一次关闭信号
+- **`academicsearch` 分页不再静默退化（P1）**：缓存键此前不含 `page`，`page≥2` 在 TTL 内会命中第一页的记录并返回第一页结果。现在页码参与缓存键
+- **缓存代次写入的静默丢弃变为显式报告**：`Clear()` 与在飞写入并发时，旧代次视图的写入按设计作废，此前静默返回 `nil`；现在返回哨兵 `cache.ErrStaleGeneration`，`mcp` 调用方按竞态静默处理，其它写入错误记日志
+- **mcphub 空结果按失败同待遇冷却**：后端返回 200 但零结果（或抓取空正文）此前记进失败清单却不触发冷却，语义不对称且持续重试浪费上游配额；现在以哨兵 `mcphub.ErrEmptyResults` 判定并参与冷却（不靠错误文本关键词匹配）
+- **本端限流的归因不再失真**：`baidu` / `bing` / `google` / `github` / `googlenews` / `wikipedia` / `so360` 七个引擎在本端限流器拒绝放行时返回「空结果 + nil error」，被编排层记成「成功但零结果」——失败清单为空、聚合错误变成「所有搜索引擎均未返回有效结果」，控制中心的失败构成里完全看不到限流这一类。现在统一返回哨兵 `antirobot.ErrLocalRateLimit`，失败清单正确产出 `kind=rate_limit`
+- **评分流水线热点：分词去正则**：`tokenize` 是评分流水线的 CPU 与分配热点（正则 `FindAllString` 的匹配状态机开销高），改为手写字节扫描，语义逐字节等价（等价性用例以旧正则实现为 oracle 覆盖中英混排、CJK 长串、emoji、ASCII 边界等语料）
+- **独立评审补缺口（合入前）**：`baidu` / `bing` / `google` / `so360` / `arxiv` / `github` 补齐 `SearchContext`（ctx 取消后不再改退避 / 冷却 / 会话）；`KeyPool.MarkInvalidFor` 取较长截止，并发短冷却不再覆盖鉴权长冷却；DDG 本端限流改走 `LocalLimitSkipped`；`academicsearch` 省略 page 与 page=1 共用缓存键；TinyFish / Keenable 的 429/403 按 `keyErrorKindByStatus` 分类；`NewKeyError` 零 Kind 强制写成 transport
+
+## v3.10.4 — 2026-11-05（发布整包、日志级别与并发失败可观测性、SQLite 连接池上限）
+
+### 新增
+
+- **每平台发布整包（含 Skill）**：Release 除裸二进制外新增四个平台压缩包——Windows 用 `.zip`、Linux/macOS 用 `.tar.gz`，解压即得 `websearch-mcpserver` 与 `websearch-mcp-cli` 两个二进制、`config.example.yaml` / `dashboard.example.yaml`、LICENSE、中英 README 与 `skills/`（`websearch-mcp` + `everything-http-server`）。整包同样附 `.sha256`；裸二进制继续单独发布，要单文件仍可直接取。压缩走 gzip -9 / zip -9（Go 直出二进制，未做 UPX 等加壳），实测服务端单二进制 gzip -9 由 26.8 MiB 压到 10.6 MiB（−61%）
+- **SQLite 连接池上限可配置**：新增 `cache.max_open_conns`（默认 2，原 4）、`search_history.max_open_conns`（默认 1，原 2）、`dashboard.max_open_conns`（默认 1，原 1）；0/负值取各自默认，上限 32。每条连接自带一份页缓存（SQLite 默认 2 MB），调低默认即压低常驻内存；需要更高并发可自行调回
+
+### 修复
+
+- **`log_level` 一直不生效**：`pkg/log` 的 `SetLoggerLevel` 丢弃了 `zerolog.Logger.Level()` 的返回值（该方法返回副本、不修改原 logger），级别始终停在 trace——配 `log_level: error` 仍会输出 info/debug，且每次 `/searxng/search` 都把整份响应 JSON 当 debug 落盘。改为写回包级 logger，并按文档承诺支持 debug/info/warn/error（大小写不敏感）；未配置（空串）与未知值回落 info，不再有静默风险
+- **并发搜索失败在日志里不可见**：`/searxng/search` 的失败分支只回 HTTP 500 不写日志，并发限流下成片失败只能靠复现定位；现在失败留一行 `search_failed`（含 query 与错误原因），`smartsearch` 工具边界的失败同样补一行 `smartsearch_failed`。上游限流本身仍需靠入口侧并发控制缓解，本次只补可观测性
+
+## v3.10.3 — 2026-10-31（托管 MCP 抓取：免 Key 端点真正参与 fetch）
+
+> 让托管 MCP 抓取真正成为 cleanfetch 的优化来源：`f835d60`（上游响应头兜底超时放宽到 60s）、`f935776`（代理由准入条件改为可达性优化）、`4886046`（远端抓取链托管 MCP 优先）、`e335777` / `0315e06`（search / configuration / roadmap 文档与配置样例同步）。
+
+### 变更
+- **托管 MCP 的代理从「准入条件」改为「可达性优化」**：`exa`、`firecrawl` 预设默认「有代理则走代理、无代理直连」，不再因为未检测到代理被整轮跳过（`parallel`、`anysearch` 恒直连）；`requires_proxy` 保留为显式覆盖——`true` = 硬性要求代理、无代理则跳过，`false` = 强制直连。两轮出口实测（2026-10-20、2026-10-31）四个端点均可直连，硬性跳过只会让免 Key 托管抓取白白缺席
+- **cleanfetch 远端抓取链改为托管 MCP 优先**：`fetch_mode` 非 off 时远端链顺序由「供应商 fetch API（TinyFish/Keenable）→ mcphub 托管 MCP」反转为「mcphub 托管 MCP → 供应商 fetch API → 本地 webfetch/Jina」。`tryRemote` 取第一个非空结果即返回，而供应商 fetch API 只做纯 HTTP 抓取：实测 TinyFish 对纯客户端渲染的 `open.spotify.com` 返回 56 字符应用外壳，排在前面等于把会渲染的托管 MCP 挡在门外（parallel / anysearch / exa 对同一 URL 分别返回 8906 / 29553 / 2085 字符渲染正文）。注意托管 MCP 的 `exa` / `anysearch` 与 apipool / hybrid 的同名供应商指向同一上游服务的不同入口（前者多走匿名档、按出口 IP 限流，后者用配置的 Key），额度口径独立但共用出口 IP
+
+### 修复
+- **上游响应头兜底超时不再先于调用方预算打断请求**：`pkg/proxy` 默认 transport 的 `ResponseHeaderTimeout` 由 15s 放宽到 60s。该值此前低于每个调用方自带的预算（`pkg/client` 默认 30s、`mcp_hub.fetch_timeout_sec` 默认 45s、`mcp_hub.timeout_sec` 默认 20s），托管 MCP 抓取是服务端渲染、偶发十几秒才出响应头，被误判为超时并触发该 server 60s 冷却，整条远端抓取链随即降级到本地 webfetch，表现为「可能需要 JavaScript 渲染」的空正文或 `extract_failed`；放宽后由各调用方自身的超时决定失败时机，兜底值只作上限
+
 ## v3.10.2 — 2026-10-25（国际化治理：日志 / MCP 元数据 / 控制中心 / 工具返回内容 zh-en 双档）
 
 > 四面 i18n 一次交付：`d5f7780`（基础设施 + 日志层 + MCP 描述）、`7b1c246`（控制中心后端与前端）、`d51a0ea`（配置样例与文档同步）、`0268707`（tool 域）、`2f18a0d`（fetch 域）、`7e16572`（provider 域）、`1fac4e9`（search 域）。

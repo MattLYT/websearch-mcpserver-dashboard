@@ -18,7 +18,7 @@
   <img src="docs/images/hero-banner.png" alt="Multi-engine search fusion: Baidu, Bing, DuckDuckGo, API engines and 9 academic sources merge locally into search results, papers, pages/PDFs and local files" width="900">
 </p>
 
-An MCP search service written in Go. Built-in Baidu web search, Bing, DuckDuckGo and other general-purpose engines, four zero-key hosted MCP upstreams (Parallel / AnySearch / Exa / Firecrawl), and 9 academic search engines. Search, scoring, and caching all happen locally. Use it as MCP tools in Claude Code, Qwen Code, or Cursor, or embed it as a Go module in your own service.
+An MCP search service written in Go. Built-in Baidu web search, Bing, DuckDuckGo and other general-purpose engines, four zero-key hosted MCP upstreams (Parallel / AnySearch / Exa / Firecrawl), and 9 academic search engines. Search, scoring, and caching all happen locally. Use it as MCP tools in Claude Code, Qwen Code, or Cursor, or embed it as a single-instance Go module in your own service (boundaries in [docs/api.en.md](docs/api.en.md)).
 
 **Free, China-friendly, LLM-ready.** Works with zero keys; keys are used only when you provide them.
 
@@ -35,10 +35,28 @@ Layered design: clients see up to five MCP tools; the engine group is assembled 
 | Layer | Role |
 |-------|------|
 | **Client** | Claude Code / Qwen Code / Cursor / HTTP API / embed as a Go module |
-| **Protocol** | `/mcp` up to five tools · `/searxng/search` for LiteLLM · `/__admin` process management · `/dashboard` optional local console · `/metrics` Prometheus observability |
+| **Protocol** | `/mcp` up to five tools · `/__admin` process management · `/dashboard` optional local console · `/metrics` Prometheus observability |
 | **Orchestration** | `factory` / `mode` · `hybrid` / `apipool` / `mcphub` · `enhance` (RRF / Boost / MMR) |
 | **Engines** | General: Baidu web / Qianfan / Bing / DDG / Tavily / Exa / AnySearch / Doubao / Yuanbao / TinyFish / Keenable + 4 hosted MCP upstreams; 9 academic sources in parallel |
 | **Support** | SQLite cache, system-proxy auto-detect, webfetch (SSRF), MinerU, streaming LLM summary, Everything |
+
+### Two access modes: stdio and HTTP daemon
+
+Both paths share the same `mcp.NewMCPServer(conf)` and the same `config.yaml`, so tool capabilities are equal. The difference is the transport and the management / observability surface:
+
+<p align="center">
+  <img src="docs/images/transport-modes.en.svg" alt="npm / dsh stdio path versus Release / GHCR HTTP daemon path, both built on the same mcp.NewMCPServer core" width="900">
+</p>
+
+| | npm / dsh (stdio) | Release / GHCR (HTTP daemon) |
+|---|----|----|
+| Process | the dsh MCP client spawns one `cmd/cli` child per session | `websearch-mcpserver start` stays resident; refcount / PID across clients |
+| Protocol | stdin/stdout JSON-RPC, no listening port | `POST /mcp` Streamable HTTP, `127.0.0.1:8338` by default |
+| Tools | the same set of up to 5 tools | the same set of up to 5 tools |
+| Exclusive | Node shim only resolves the platform package and `spawn`s it; no postinstall, no runtime download | `/dashboard/`, `/metrics`, `/__admin`, `auth_token`, SSE progress |
+| Config | falls back to in-memory `mode: engine` defaults; point `WEBSEARCH_MCP_CONFIG` at a personalized `config.yaml` | `start` writes a complete preset `config.yaml` on first run |
+
+> **The HTTP daemon is the full-featured form.** stdio is not a stripped-down build, and it is not a thin client that starts the daemon: the Node shim only `spawn`s a binary, and that Go binary is already a complete MCP server — it simply listens on no port and has no management / observability surface. Config files are interchangeable between the two; see [docs/configuration.en.md](docs/configuration.en.md) for the field differences.
 
 Fallback chain, proxy detection, and embedding details: [docs/architecture.en.md](docs/architecture.en.md).
 
@@ -59,17 +77,17 @@ Five retrieval tools feed into each other. Saved long search, webpage and PDF bo
 | Capability | Description |
 |------------|-------------|
 | Zero-key search | Recommended `mcphub`: hosted-MCP cascade over Parallel / AnySearch / Exa / Firecrawl with cooldown failover, no API keys required; `engine` mode uses local Baidu web + Bing instead |
-| Multi-engine fusion | Multiple search modes, 9 general engines + 4 hosted MCP upstreams + 9 academic engines, auto-fallback on primary failure |
+| Multi-engine fusion | Multiple search modes, 9 general engines + 4 hosted MCP upstreams + 9 academic engines, auto-fallback on primary failure; `smartsearch` supports tool-level `include_domains` / `exclude_domains` host filters (subdomains included, exclusions win, applied before fetching and truncation) |
 | Relevance scoring | RRF fusion ranking + lexical alignment / domain quality / consensus / authority / recency boosts, low-score results pruned; MMR breaks up mirrors / reposts |
 | Response transparency | Failure lists, date and retrieval provenance; request cancellation propagates through every engine with a per-engine soft timeout; oversize search results retain candidate previews and a `result_ref` for complete body delivery through the `cleanfetch` saved-result mode |
 | Academic search | 9 academic engines in parallel, scored by citation count / journal authority / PDF availability / recency; cross-engine DOI dedup |
 | Web fetching | `cleanfetch` with built-in SSRF / DNS-rebinding protection and oversized-file pre-check; fallback to Jina Reader; optional `fetch_mode` reuses hosted MCP fetching |
-| PDF parsing | With a token, local PDFs use whole-document MinerU precise archival, reusing saved pages/tasks; Markdown, images and ZIPs persist beside the PDF. Agents can inspect and reuse existing Markdown. Supports budgeted batches and restart-safe continuation. Remote PDFs retain precise parsing and text fallback. |
+| PDF parsing | With a token, local PDFs use whole-document MinerU precise archival, reusing saved pages/tasks; Markdown, images and ZIPs persist beside the PDF. Agents can inspect and reuse existing Markdown. Supports budgeted batches and restart-safe continuation. Remote PDFs retain precise parsing and text fallback. Optional experimental PDFium dynamic-library text backend (`pdf_parser.pdfium`; platform archives ship a standard library under `third_party/pdfium/<arch>/`, and the GHCR image, MCPB bundles and npm platform packages carry the same pinned build, auto-enabled when present, falling back to pure Go when missing). |
 | LLM summarization | Optional OpenAI-compatible API for structured summaries, with streaming progress |
 | System proxy | Once Clash etc. enables the system proxy, overseas engines / Jina Reader use it automatically |
 | Local file search | `file_search` uses the Everything index for millisecond path lookup, with directory allowlists and lexical filtering (requires Everything HTTP Server) |
-| Local console | Optional `dashboard.enabled`, a read-only `/dashboard/` UI: call stats, source health, failure classes, whitelisted config edits, plus Prometheus-format `GET /metrics` (off by default) |
-| Lightweight deploy | Single binary, no CGO, reference-counted process management, embeddable as a Go module |
+| Local console | Optional `dashboard.enabled`, a local `/dashboard/` UI with call metrics, source health, runtime maintenance, diagnostics, and authenticated settings; `GET /metrics` always serves in-process metrics and adds sanitized telemetry aggregates when the console is enabled |
+| Lightweight deploy | Single binary, no CGO, reference-counted process management; `config.slim.yaml` targets 2C2G VMs (admission control + cache + memory reclaim); embeddable as a single-instance Go module |
 | Chinese / English | `language: auto|zh|en` covers logs, MCP tool descriptions and parameter docs, and the console UI in one switch; `auto` follows the system language, and the console additionally negotiates per request from the browser language |
 
 ---
@@ -95,7 +113,8 @@ The full project motivation, a dimension-by-dimension comparison with existing s
 ## Quick Start
 
 ```bash
-# 1. Download a binary: https://github.com/daidaiJ/websearch-mcpserver/releases
+# 1. Download: https://github.com/daidaiJ/websearch-mcpserver/releases
+#    Prefer the platform archive (Windows .zip / Linux+macOS .tar.gz): both binaries, config samples, skills/ and the PDFium library
 # 2. Start (no hand-written config, no API keys)
 #    Windows auto-start on boot (optional)
 ./websearch-mcpserver.exe install
@@ -121,6 +140,61 @@ Or use MCP Hooks for session auto start/stop (Qwen Code example; full details in
   }
 }
 ```
+
+### Install via npm (dsh plugin / any MCP client)
+
+Once a version's Release assets are ready, a separate `vX.Y.Z-npm` tag publishes the npm packages (`v3.10.5-npm` -> npm `3.10.5`): prebuilt per-platform binaries are selected automatically via `os` / `cpu`, with no postinstall, no runtime download and no API key. The Go binary ships in platform subpackages; the Node side is a ~90-line launcher shim.
+
+```bash
+# DeepSeek Harness: install as a one-line plugin (web profile)
+dsh plugin --profile web add dsh-websearch-mcpserver
+dsh --profile web --dump-config       # the mcp-websearch row should appear
+dsh web                               # web bundles have no HMR; restart required
+
+# Any other MCP client (Claude Code / Cursor / Qwen Code / ...): generic stdio CLI
+npm i -g websearch-mcp-cli
+```
+
+```json
+{
+  "mcpServers": {
+    "websearch": { "command": "websearch-mcp-cli" }
+  }
+}
+```
+
+> **Important: a fresh install only gets you "it runs". Getting the best results requires a personalized config.**
+> With no config file the stdio binary uses in-memory defaults (`mode: engine`): search works, but you miss the zero-key hosted-MCP cascade, multi-provider key pools, academic-source weighting, fetch fallbacks, proxy handling, language and result budgets — the parts that actually decide result quality. The same server behaves very differently with a scenario-tuned config.
+
+**Read the docs yourself, or have your agent read them** (recommended, saves time): humans start with the tuning path in [docs/HUMAN_GUIDE.en.md](docs/HUMAN_GUIDE.en.md) and the full reference in [docs/configuration.en.md](docs/configuration.en.md); agents should read [docs/AGENT_GUIDE.en.md](docs/AGENT_GUIDE.en.md) plus `docs/configuration.en.md` and `config.example.yaml`.
+
+An npm install only gives you the Go binary — **the repo source is usually not on your machine**. The prompt below is therefore self-contained: it names the repository and the exact doc URLs, so you can paste it straight from the GitHub page into any agent without "this project" being ambiguous. If you already work inside a checkout, drop the fetch step.
+
+```text
+I installed websearch-mcp-cli / dsh-websearch-mcpserver via npm and need a
+personalized config for it.
+The repository is https://github.com/daidaiJ/websearch-mcpserver ; the config
+docs live only there and I may not have the source on this machine. First check
+whether the current directory is a checkout of that repo: if so read it directly;
+otherwise clone it shallowly with
+git clone --depth 1 https://github.com/daidaiJ/websearch-mcpserver to a temp dir,
+or fetch these raw files:
+  https://raw.githubusercontent.com/daidaiJ/websearch-mcpserver/master/docs/AGENT_GUIDE.en.md
+  https://raw.githubusercontent.com/daidaiJ/websearch-mcpserver/master/docs/configuration.en.md
+  https://raw.githubusercontent.com/daidaiJ/websearch-mcpserver/master/config.example.yaml
+Then ask me about my OS, network (do I need a proxy), which API keys I have, and
+my main use case (Chinese web / academic papers / code docs / deep research).
+Generate config.yaml at an absolute path on my machine
+(Windows: %USERPROFILE%\.config\websearch\config.yaml;
+ otherwise ~/.config/websearch/config.yaml) with only the necessary overrides,
+explain each choice, skip engines I do not use, and never write secrets in plain text.
+Finally tell me the exact absolute path to put in WEBSEARCH_MCP_CONFIG and how to
+verify it took effect.
+```
+
+Then export `WEBSEARCH_MCP_CONFIG=/abs/path/to/config.yaml` before launching dsh (the plugin shim turns it into `-c`); other clients can set the same variable under `mcpServers.websearch.env`, or pass `args: ["-c", "/abs/path/config.yaml"]`. Tune first: `mode` (`mcphub` for zero key / `apipool` with keys / `engine` fully local), `mcp_hub.preset` and `fallback_engines`, `sk_list`, system proxy, `language`, `fetch_mode`, academic engine switches, result count and timeout budgets, `cache`.
+
+Non-`web` profiles, the platform matrix, checksums, permission disclosure and troubleshooting: [docs/installation.en.md](docs/installation.en.md#npm--dsh-plugin-distribution). Packaging and release notes: [npm/README.md](npm/README.md).
 
 ---
 
@@ -149,11 +223,13 @@ The four built-in `mcphub` presets:
 
 ## Local Control Center (optional, off by default)
 
-With `dashboard.enabled: true`, open `http://127.0.0.1:8348/dashboard/` in a local browser. Four pages: overview KPIs and client usage grouping, per-source health and failure composition, request-level call chains (filterable, CSV export), and whitelisted config writes after backup; fully passive observation — failure classes are reported only, calls are never skipped.
+With `dashboard.enabled: true`, the default URL is `http://127.0.0.1:8338/dashboard/`. The five pages cover overview and client usage, sources, tools and capabilities, call history, and settings. Call history supports filtering and CSV export.
+
+The local Windows native deployment uses `http://127.0.0.1:8348/dashboard/`. See the [local maintenance guide](docs/local/maintenance.md).
 
 ![Control center overview](docs/images/dashboard-overview.jpg)
 
-To enable, copy `dashboard.example.yaml` to `dashboard.yaml` next to `config.yaml` (first `start` / `install` auto-generates it **enabled by default** with a random local admin password); delete the file and restart for a clean rollback with zero telemetry overhead. Privacy defaults: queries are stored only as sanitized hash + topic metadata; secrets and raw query text never reach the database and are never echoed; loopback-only reads by default, writes require `admin_password`. `GET /metrics` additionally exposes read-only, sanitized aggregates in Prometheus/OpenMetrics text; it requires `dashboard.enabled: true` and returns 503 otherwise.
+To enable, copy `dashboard.example.yaml` to `dashboard.yaml` next to `config.yaml` (first `start` / `install` auto-generates it **enabled by default** with a random local admin password); delete the file and restart for a clean rollback with zero telemetry overhead. Privacy defaults: queries are stored only as sanitized hash + topic metadata; secrets and raw query text never reach the database and are never echoed; Access is loopback-only by default. Eligible clients can release routing cooldowns, refresh official quota, clean local storage, and run manual diagnostics without a password. Search and fetch trials that may consume provider quota still require confirmation. Saving or restoring settings, managing keys, restarting, and resetting or adjusting quota require the admin password. `GET /metrics` additionally exposes Prometheus/OpenMetrics text (read-only): in-process metrics (in-flight requests, uptime, goroutines, heap allocation, telemetry flag) are always present, while tool/provider aggregates come from the sanitized telemetry store and are appended once `dashboard.enabled: true`.
 
 > Page details, every config key, shortcut placement, the security model and call attribution: [docs/dashboard.en.md](docs/dashboard.en.md).
 
@@ -172,7 +248,7 @@ To enable, copy `dashboard.example.yaml` to `dashboard.yaml` next to `config.yam
 | 📚 Reference | [docs/search.md](docs/search.md) | Search modes, engine reference, relevance scoring, MCP tool parameters |
 | 📚 Reference | [docs/architecture.md](docs/architecture.md) | Architecture, fallback chain, proxy detection, caching, Go module embedding, web-researcher extension |
 | 📚 Reference | [docs/design.md](docs/design.md) | Design background & goals: project motivation, comparison with existing solutions, design principles |
-| 📚 Reference | [docs/api.md](docs/api.md) | Go Module API and HTTP API (MCP / SearXNG / Admin endpoints) |
+| 📚 Reference | [docs/api.md](docs/api.md) | Go Module API and HTTP API (MCP / Admin / observability endpoints) |
 | 📚 Reference | [docs/dashboard.md](docs/dashboard.md) | Local dashboard: every config key, write-operation security model, privacy boundaries |
 | 📚 Reference | [docs/developers.md](docs/developers.md) | Developer guide: package layout, interface contracts, tool call chains, change touchpoints |
 | 📚 Reference | [CHANGELOG.md](CHANGELOG.md) | Version changelog |

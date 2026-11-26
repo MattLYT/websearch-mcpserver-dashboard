@@ -38,12 +38,90 @@ func TestDefault(t *testing.T) {
 	if conf.SmartSearch.Enhance == nil || !*conf.SmartSearch.Enhance {
 		t.Error("Default smartsearch.enhance should be true")
 	}
+	if conf.SmartSearch.PrimarySourceBoost == nil || !*conf.SmartSearch.PrimarySourceBoost {
+		t.Error("Default smartsearch.primary_source_boost should be true")
+	}
 	// 失效引擎（被反爬识别）默认禁用
 	if conf.Google.Enabled {
 		t.Error("Default Google should be disabled (anti-bot)")
 	}
 	if conf.Baidu.WebEnabled {
 		t.Error("Default Baidu web engine should be disabled (anti-bot)")
+	}
+}
+
+func TestPDFiumConfigMode(t *testing.T) {
+	for _, tt := range []struct {
+		in   string
+		want string
+	}{
+		{"", "fallback"},
+		{"fallback", "fallback"},
+		{"PRIMARY", "primary"},
+		{"primary", "primary"},
+		{"unknown", "fallback"},
+	} {
+		if got := (PDFiumConfig{Mode: tt.in}).GetMode(); got != tt.want {
+			t.Errorf("PDFiumConfig{Mode:%q}.GetMode() = %q, want %q", tt.in, got, tt.want)
+		}
+	}
+}
+
+func TestPDFiumConfigEnabled(t *testing.T) {
+	if !(PDFiumConfig{}).IsEnabled() || (PDFiumConfig{}).Explicit() {
+		t.Error("zero value must auto-detect")
+	}
+	if !(PDFiumConfig{Enabled: boolPtr(true)}).IsEnabled() {
+		t.Error("explicit true must enable")
+	}
+	if (PDFiumConfig{Enabled: boolPtr(false)}).IsEnabled() {
+		t.Error("explicit false must disable")
+	}
+}
+
+func TestLoad_PDFium(t *testing.T) {
+	viper.Reset()
+	t.Setenv("WEBSEARCH_CONFIG", "")
+	path := filepath.Join(t.TempDir(), "config.yaml")
+	yaml := "pdf_parser:\n  enabled: true\n  pdfium:\n    enabled: true\n    path: lib/pdfium.dll\n    mode: primary\n"
+	if err := os.WriteFile(path, []byte(yaml), 0644); err != nil {
+		t.Fatal(err)
+	}
+	conf, err := Load(path)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if conf.PDFParser.PDFium.Enabled == nil || !*conf.PDFParser.PDFium.Enabled || conf.PDFParser.PDFium.Path != "lib/pdfium.dll" || conf.PDFParser.PDFium.GetMode() != "primary" {
+		t.Fatalf("PDFium config = %+v", conf.PDFParser.PDFium)
+	}
+}
+
+func TestLoad_SmartSearchPrimarySourceBoost(t *testing.T) {
+	cases := []struct {
+		name string
+		yaml string
+		want bool
+	}{
+		{"omitted defaults on", "mode: engine\n", true},
+		{"explicit off", "smartsearch:\n  primary_source_boost: false\n", false},
+		{"explicit on", "smartsearch:\n  primary_source_boost: true\n", true},
+	}
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			viper.Reset()
+			t.Setenv("WEBSEARCH_CONFIG", "")
+			path := filepath.Join(t.TempDir(), "config.yaml")
+			if err := os.WriteFile(path, []byte(tc.yaml), 0644); err != nil {
+				t.Fatal(err)
+			}
+			conf, err := Load(path)
+			if err != nil {
+				t.Fatal(err)
+			}
+			if got := conf.SmartSearch.PrimarySourceBoostEnabled(); got != tc.want {
+				t.Fatalf("PrimarySourceBoostEnabled() = %v, want %v", got, tc.want)
+			}
+		})
 	}
 }
 
@@ -722,5 +800,32 @@ func TestInlineMaxCharsOrDefault(t *testing.T) {
 	}
 	if _, enabled := (SmartSearchConfig{InlineMaxChars: -1}).InlineMaxCharsOrDefault(); enabled {
 		t.Error("负数应禁用落盘")
+	}
+}
+
+// TestSQLiteMaxOpenConns 连接池上限：0/负值原样返回（由各库按自身默认解析），
+// 超过硬顶按硬顶截断，中间值原样透传。
+func TestSQLiteMaxOpenConns(t *testing.T) {
+	for _, tc := range []struct {
+		name string
+		in   int
+		want int
+	}{
+		{"zero_keeps_package_default", 0, 0},
+		{"negative_keeps_package_default", -5, 0},
+		{"passthrough", 4, 4},
+		{"clamped_to_ceiling", maxSQLiteOpenConns + 100, maxSQLiteOpenConns},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			if got := (CacheConfig{MaxOpenConns: tc.in}).GetMaxOpenConns(); got != tc.want {
+				t.Errorf("cache: %d → %d, want %d", tc.in, got, tc.want)
+			}
+			if got := (SearchHistoryConfig{MaxOpenConns: tc.in}).GetMaxOpenConns(); got != tc.want {
+				t.Errorf("search_history: %d → %d, want %d", tc.in, got, tc.want)
+			}
+			if got := (DashboardConfig{MaxOpenConns: tc.in}).GetMaxOpenConns(); got != tc.want {
+				t.Errorf("dashboard: %d → %d, want %d", tc.in, got, tc.want)
+			}
+		})
 	}
 }

@@ -10,7 +10,7 @@
 
 ## 项目一句话定位
 
-**websearch-mcpserver** 是一个用 Go 编写的轻量级 MCP 搜索服务，零 API Key 即可运行，支持 Claude Code / Qwen Code / Cursor 等 MCP 客户端。提供四大核心能力：
+**websearch-mcpserver** 是一个用 Go 编写的轻量级 MCP 搜索服务，零 API Key 即可运行，支持 Claude Code / Qwen Code / Cursor 等 MCP 客户端。提供五大核心能力：
 
 | 能力 | 说明 |
 |------|------|
@@ -18,7 +18,7 @@
 | **API 搜索** | API Key 池轮转模式，支持百度千帆/Tavily/Exa/AnySearch/豆包/元宝等多种 API 供应商，失败自动切换 |
 | **学术搜索** | arXiv/Crossref/OpenAlex/PubMed/Semantic Scholar/Google Scholar/Europe PMC/DBLP/DOAJ 九大学术引擎并发，DOI 跨引擎去重、逐引擎错误透传 |
 | **网页抓取** | 增强型网页内容提取（TLS 指纹伪装 + SSRF 防护 + Jina Reader 备选） |
-| **PDF 解析** | MinerU AI 增强 PDF 解析（表格/公式/多栏/图片智能识别），无 Token 自动降级 |
+| **PDF 解析** | MinerU AI 增强 PDF 解析（表格/公式/多栏/图片智能识别），无 Token 自动降级；可选实验性 PDFium 动态库文本后端 |
 
 ---
 
@@ -42,7 +42,6 @@
 cmd/              # 入口：main.go + 平台初始化（Windows 代理检测等）
 mcp/              # MCP 协议层：工具注册、请求处理
 server/           # HTTP 服务：生命周期、路由
-searxng/          # SearXNG 兼容 HTTP 端点
 
 pkg/
 ├── search/       # ★ 搜索编排层（factory.go 为组合根，只做装配与类型别名）
@@ -59,14 +58,16 @@ pkg/
 ├── fetch/        # 抓取与解析族
 │   ├── webfetch/       # 增强型网页抓取（SSRF 防护、DNS rebinding 检测、PDF 解析分支）
 │   ├── jina/           # Jina Reader 备选抓取
-│   └── mineru/         # MinerU PDF 解析
+│   ├── mineru/         # MinerU PDF 解析
+│   └── pdfium/         # 实验性 PDFium 动态库文本后端（purego 懒加载）
 ├── llm/          # LLM：Client + 搜索摘要 Summarizer
 ├── config/       # 配置加载与结构体定义
 ├── cache/        # SQLite 缓存（6h 过期，后台清理）
 ├── client/       # HTTP 客户端（API 供应商共用）
 ├── proxy/        # 系统代理自动检测（Windows 注册表 / 环境变量）
 ├── daemon/       # 引用计数进程管理
-└── log/          # 日志配置
+├── log/          # 日志配置
+└── third_party/  # 可选预编译动态库（PDFium，按架构；CI 下载后随整包分发）
 ```
 
 ---
@@ -125,7 +126,7 @@ pkg/
 | 通用评分管线（RRF/域名品质/词汇对齐/稀有词/共识权威新鲜度 Boost/阈值过滤/意图分类/MMR） | v2.14.0 已全部实现 | 不要重复立项 |
 | Google 网页引擎 | 2025-01 起 JS 挑战全量硬化，"凭据缺失"模型，HTTP 200 空壳零结果；UA/TLS 伪装全部失效（详见 `pkg/config/config.go` GoogleConfig 注释） | 保持默认关闭，勿再尝试伪装修复 |
 | Google wml + Nokia UA 绕过（SearXNG PR #6546 路线） | 2026-09-03 实测：HK 代理出口下首请求 429 进 /sorry/，其余 200 均为 JS 挑战空壳，Google 未对 Nokia UA 返回 WML/XML | 强依赖出口 IP 信誉，非普适方案；wml 遗留端点随时可能被 Google 移除，勿照抄 |
-| 百度 tn=json 接口（SearXNG baidu.py 路线） | 2026-09-03 实测：直连裸客户端 3/3 被 302 至 wappass 验证码，预热 cookie 无效；同 IP 下 HTML 引擎同样被 CAPTCHA。识别主因疑似 IP 信誉 + TLS 指纹，与 HTML/JSON 入口无关 | tn=json 非免检通道，JSON 接口不能替代 pkg/engine/baidu 现有反检测层 |
+| 百度 tn=json 接口（SearXNG baidu.py 路线） | 2026-09-03 实测：直连裸客户端 3/3 被 302 至 wappass 验证码，预热 cookie 无效；同 IP 下 HTML 引擎同样被 CAPTCHA。识别主因疑似 IP 信誉 + TLS 指纹，与 HTML/JSON 入口无关 | tn=json 非免检通道，JSON 接口不能替代 pkg/search/engine/baidu 现有反检测层 |
 | DDG / arXiv 限流 | 服务端窗口限流，引擎内置钳制（DDG 1/s·6/min，arXiv 1/s·12/min + 3s 间隔）+ 429 冷却避让 + 预算感知重试 | 调整限流参数须实测校准，勿放宽内置上限 |
 | 360 搜索（so360，2026-10-06 出口实测） | 直连与代理均 HTTP 200 + 自然结果（`li.res-list` + `data-mdurl` 真实 URL，`div.g-mohe` 特型卡需过滤）；解析契约对齐上游 so360.py | 已注册（`so360.enabled`，默认关闭）；验证码页 wappass 按反爬拦截报错 |
 | AnySearch 匿名档（2026-10-06 出口实测） | 直连与代理均 200，POST 不带 Authorization 即匿名 IP 限流档（上游 anysearch.py 注释同口径），结果在 `data.results` | KeyPool 为空自动走匿名档，本端保守钳制 1/s·20/min；上游未公布阈值，调参须实测 |
@@ -133,6 +134,7 @@ pkg/
 | 腾讯云元宝搜索（2026-10-24 接入） | API KEY 方式 `POST api.wsa.cloud.tencent.com/SearchPro`，Bearer sk-...，返回 `Response.Pages[]`（JSON 字符串）；每月免费 2000 次，超出按量后付费（约 20 元/千次） | 已注册（`yuanbao.*`，默认不加入 apipool；hybrid 有 Key 时参与）；`yuanbao.monthly_limit` 默认 2000 并在请求前落盘拦截，禁止默认放开 |
 | TinyFish / Keenable 供应商（2026-10-24 接入） | TinyFish 仅 Key 档（免费搜索 12000 次/天、fetch 1000 URL/天，00:00 UTC 重置，国内直连实测无需代理）；Keenable 未配 Key 自动走 public 免 Key 端点（`X-Keenable-Title` 标识，按出口 IP 限流） | 均已注册（`tinyfish.*` / `keenable.*`）；两者默认不进 `apipool.engines`，hybrid 中 TinyFish 有 Key 即参与、Keenable 的 public 档需显式 `enabled: true` 才参与（质量待观察）；fetch 能力并入 cleanfetch 远端抓取链（沿用 `mcp_hub.fetch_mode`） |
 | `search_history` 本地历史（2026-10-24 接入，试验性） | smartsearch 成功后落本地 SQLite（FTS5），`search_history` MCP 工具全文检索；数据不出网，默认保留 30 天 | `search_history.enabled` 零值 = 不建库、不注册工具；实用性待真机确认，确认有价值后再转正式工具 |
+| PDFium DLL 文本后端（2026-11-14 接入，实验性） | purego 懒加载 `pdfium.dll` / `libpdfium.so` / `libpdfium.dylib`；Release 整包、GHCR 镜像、MCPB 与 npm 平台包都携带固定 `chromium/8152` 标准库（分别位于 `third_party/pdfium/<架构>/`、`/app/third_party/pdfium/<架构>/`、`server/third_party/pdfium/<架构>/`、`bin/third_party/pdfium/<架构>/`）；`pdf_parser.pdfium` 省略 enabled = 库存在才启用 fallback，`mode: primary` 可设为本地默认；34 条病态输入无挂死/panic，20p warm DLL 9.15ms vs ledongthuc 2.40ms；Linux `.so` 与真实 PDF 长跑未验证 | 默认 auto 只在库存在时启用；C 层 SIGSEGV 无法 recover，生产需 worker 隔离；wasm 退路冷启动 4.17s、峰值 503MB，勿当生产方案；CI 下载失败应让对应发布流程失败，不要静默跳过 PDFium |
 | 国际化（i18n，2026-10-25 治理） | `language: auto|zh|en` 覆盖日志 / MCP 工具描述与参数 Schema / 控制中心 / 工具返回内容四面（八域）；文案住 `pkg/i18n/locales/<域>.<语言>.json`，go-i18n + x/text 运行时，审计测试 `pkg/i18n/catalog_test.go` 双向比对代码引用与目录条目 | 新增文案只动 JSON + 用 key，勿在调用点写裸字符串；MCP 描述注册时固化、改语言需重启；HTTP 面按 `Accept-Language` 每请求协商；工具返回内容只治理本服务自产文案（外部内容与 `format_md.go` 骨架不动）；改错误文案必须同步核对三处关键词判类 |
 | GitHub（2026-10-24 接入） | `api.github.com` 国内直连可达无需代理；匿名 search 10/min、core 60/h，PAT 提额 search 30/min、core 5000/h（官方 docs 核对）；github.com HTML 是 JS 渲染抓不到，搜索与 cleanfetch 仓库/blob 特判均优先走 REST API（`blob` 走 contents API 取原文——raw.githubusercontent CDN 国内无代理不可达，勿改回），API 失败自动回退（搜索回 Bing `site:github.com`，抓取回 webfetch → Jina 链）；code search 要求认证不做 | 已注册（`github.enabled`，默认关闭；`github.api_key`/`token_list` 配 PAT，env `GITHUB_TOKEN`）；限流冷却取 Retry-After / x-ratelimit-reset；EngineAdapters.GitHub 收接口类型（typed-nil 陷阱见 InitGithubEngine 注释） |
 | Reddit（2026-10-24 评审后整线放弃） | 浏览器 UA 全拦（HTML/.json/api 均 403），`.rss` 用脚本 UA 可达但 PullPush 被 Cloudflare 挡死；官方 2026-09-30 公告：新公共 API 申请 2026-10-31 截止、RSS 2026-11-13 全线停、未注册 app 2027-01-12 移除、公共 Data API 2027-03 终止 | 两条候选通道（OAuth script app / RSS 兜底）均在死线上，收益期 < 5 个月，不立项；OAuth 调研结论留档 docs/optimization-roadmap.md N7，上游重开（Devvit/普适免费档）再议 |
@@ -163,23 +165,27 @@ docker build -t websearch-mcpserver .
 1. **修改搜索逻辑前**，先读 `pkg/search/inf.go` 了解接口契约，再读 `hybrid.go` 了解编排流程
 2. **新增配置项时**，同步更新 `pkg/config/config.go`、两个 `config.example.yaml`，以及 `docs/configuration.md` / `docs/configuration.en.md`（搜索/工具参数还要改 `docs/search.md`、`docs/api.md`、README）
 3. **涉及反检测/限流**，修改应在 `pkg/antirobot/` 层进行，不要在各引擎包中重复实现
-4. **学术搜索与通用搜索是独立模块**，学术引擎在 `pkg/academic/`，通用引擎在 `pkg/engine/baidu/` `pkg/engine/bing/` 等，不要混淆
-5. **发布矩阵拆分，不要合成一套 6 平台**：GitHub Release = linux/windows amd64 + darwin amd64/arm64；GHCR = linux/amd64+arm64；MCP Registry mcpb 走 `vX.Y.Z-registry` tag 的**独立 Release 页**（`--expect-packages 4`，server.json 下载链接指向该页，base Release 只放二进制，两类产物分开）。**先打普通 tag（`vX.Y.Z`）发 Release 并推 GHCR 镜像**；**发完、Release 产物就绪后再单独打 `-registry` 后缀 tag 发 MCP Registry**（不推镜像，不要和版本 tag 一起推）。后补的 `vX.Y.Z-registry` 钉同一 commit（重跑工作流时需钉到含新 workflow 的 commit——打包原料从 base Release 下载，不重编译）。linux-arm64 走 GHCR，不要把 linux-arm64 / windows-arm64 加回 Release 来对齐 Docker 或旧版 v3.1.1 MCP
+4. **学术搜索与通用搜索是独立模块**，学术引擎在 `pkg/academic/`，通用引擎在 `pkg/search/engine/baidu/` `pkg/search/engine/bing/` 等，不要混淆
+5. **发布矩阵拆分，不要合成一套 6 平台**：GitHub Release = linux/windows amd64 + darwin amd64/arm64；GHCR = linux/amd64+arm64；MCP Registry mcpb 走 `vX.Y.Z-registry` tag 的**独立 Release 页**（`--expect-packages 4`，server.json 下载链接指向该页，base Release 只放裸二进制与每平台整包（含 `skills/`），不放 mcpb，两类产物分开）。**先打普通 tag（`vX.Y.Z`）发 Release 并推 GHCR 镜像**；**发完、Release 产物就绪后再单独打 `-registry` 后缀 tag 发 MCP Registry**（不推镜像，不要和版本 tag 一起推）。后补的 `vX.Y.Z-registry` 钉同一 commit（重跑工作流时需钉到含新 workflow 的 commit——打包原料从 base Release 下载，不重编译）。linux-arm64 走 GHCR，不要把 linux-arm64 / windows-arm64 加回 Release 来对齐 Docker 或旧版 v3.1.1 MCP
 6. **README 顶部配图有渲染源**：`docs/images/src/`（HTML + Playwright 脚本，`python docs/images/src/render.py` 直接覆写 `docs/images/*.png`），改图改 HTML、不要手工编辑 PNG；源与用法见 `docs/images/src/README.md`
+7. **发布矩阵对称：npm 走 `-npm` 后缀 tag，不随普通 tag 发**。普通 tag（`vX.Y.Z`）只发 Release + GHCR；产物就绪后再单独打 `vX.Y.Z-npm`，由 **`npm-plugin.yml` 自己的 `on.push.tags` 接**（`release.yml` 的 tags 已排除 `-npm`，`docker.yml` 也跳过），从 **base tag** 的 Release 下载并校验 `websearch-mcp-cli-*`，按「4 平台包 → `websearch-mcp-cli` → `dsh-websearch-mcpserver`」顺序发 6 个包，npm 版本取 base 版本（`v3.10.5-npm` → `3.10.5`，`publish.sh` 剥 `-npm` 后缀）。这与 `-registry` 发 MCP Registry 的链路对称：两种后缀 tag 都不重编译、不建 base Release、不推 GHCR 镜像。**发布认证是 npm Trusted Publishing（OIDC）**：`npm-plugin.yml` job 需 `id-token: write` + Node 24 + npm 11，仓库不存任何 npm token；**不要改回 `release.yml` 的 `workflow_call` 复用**——npm 校验的是「调用方」工作流文件名，复用会与 npm 侧绑定的 `npm-plugin.yml` 失配。**平台矩阵必须跟 Release 四平台一致**，不要为对齐 Docker 加 linux-arm64 / windows-arm64；npm 版本不可复用，补发用 `npm-plugin.yml` 的 `workflow_dispatch`（tag 填 base tag 或 `-npm` tag 均可，`publish.sh` 对已存在版本跳过）。改 `npm/` 下的模板后本地跑 `bash npm/scripts/check.sh` 与 `TAG=v0.0.0 DRY_RUN=true FAKE_BINARIES=true bash npm/scripts/publish.sh`。详见 `npm/README.md`
 
 ---
 
 ## WebUI（控制中心）规范
 
-> 控制中心 = `pkg/dashboard`（后端）+ `pkg/dashboard/web`（前端）+ `pkg/telemetry`（遥测）+ `pkg/quota`（额度），独立分支 `webui` 演进。
+> 控制中心 = `pkg/dashboard`（后端）+ `pkg/dashboard/web`（前端）+ `pkg/telemetry`（遥测）+ `pkg/quota`（额度），随主分支演进。
 
 1. **前端零第三方依赖，原生二进制内嵌**：页面资源经 `go:embed`（`//go:embed web/*`）打进 exe，无 CDN、无外部请求、无框架。**htmx 评估结论（2026-09-19）：不引入**——当前交互量（筛选/刷新/弹窗/轮询）用原生 JS（`app.js` 单文件 + CSS 变量主题）完全覆盖，htmx 需要 SSR 片段接口配合，改造收益低于依赖与重构成本；若未来页面复杂度明显上升再评估。改前端时保持"零依赖 + go:embed"约束，新增资源放 `pkg/dashboard/web/`。
-2. **写操作安全模型（不可退让）**：所有写端点（设置/密钥/重启/清缓存/额度重置修正）**默认仅 loopback** + `X-Admin-Password` 头，服务端常量时间比较。用户可在 `dashboard.yaml` 配置 `write_allowed_networks` 放行任意 CIDR/IP；空值或任一非法条目均回退 loopback。读白名单及转发头不授予写权限。口令只能配在 `dashboard.yaml`（`admin_password` / `admin_password_sha256`），**永远不出现在设置页白名单和 secrets 覆盖文件**——WebUI 无法读取或修改它。未配置口令 = 写端点整体禁用。
+2. **访问与操作安全模型（不可退让）**：页面和只读 API 由 loopback 与 `allowed_networks` 放行。
+   - 两类操作都按真实连接来源校验，默认仅 loopback，可在 `dashboard.yaml` 用 `write_allowed_networks` 放行 CIDR/IP。空值或任一非法条目均回退 loopback。读白名单和转发头不授予操作权限。
+   - **免密运行态操作仅限**解除单源或全部路由冷却、强刷 Tavily / TinyFish 官方额度、清搜索缓存、清空搜索历史、清理过期或全部合规临时抓取文件、手动重探 Everything、代理连通检查、单源试搜、单 URL 试抓。免密 POST 只要求通过操作来源校验。浏览器跨站请求会被拒绝，无 `Origin` 的原生客户端仍按 `RemoteAddr` 校验。可能消耗供应商额度的试搜和试抓仍会提示并要求确认。试抓可能依次调用多个远端服务。
+   - **其余管理操作**（设置保存与备份恢复、密钥管理、重启、额度重置与修正、查看 Everything 完整索引范围）须通过页面/API 访问边界和操作来源校验，并提供 `X-Admin-Password`，配置用户名时还须 `X-Admin-User`，服务端常量时间比较。口令只能配置在 `dashboard.yaml`（`admin_password` / `admin_password_sha256`），不能从界面读取或修改，也不写入 secrets 覆盖文件。未配置口令时仅禁用需要验密的操作。
 3. **配置分层与回退**：控制中心专属配置（口令/网段/额度/品牌）住独立 `dashboard.yaml`（`config.Load` 的 overlay，`WEBSEARCH_DASHBOARD_CONFIG` 可改路径），按字段覆盖主配置；主 `config.yaml` 零改动即可升级，删文件即回退。新键一律"零值 = 安全默认"，不允许要求老配置迁移脚本。
 4. **隐私出网红线**：遥测只存脱敏元数据（查询哈希/主题/语言/关键词），错误文本服务端正则脱敏后才落库；密钥值任何接口永不回显（服务端不出网，前端掩码不算数）。新增端点时先过一遍"响应体会不会带密钥/原文"。
 5. **品牌可定制**：`dashboard.brand`（title/logo/theme/accent）走 overview/settings 响应注入；主题 = `green/blue/mono` 三预设（CSS 变量块）+ accent 覆盖，本浏览器选择存 localStorage。桌面快捷方式图标跟主题（`cmd/assets/app-{theme}.ico`）；`start`/`open`/`install` 读取 `.lnk` 逐项校验目标、参数、工作目录与图标，主题或图标内容变化时落盘带内容哈希的新 ico 并重建。
 6. **配置文档唯一入口**：控制中心所有可配置项（含 `dashboard.shortcut` 快捷方式落位、`brand.footer` 关于块）的完整参考与「agent 向人类确认清单」住 `docs/dashboard.md` / `dashboard.en.md`；新增配置键必须同步该文档与 `dashboard.example.yaml`，不允许只在代码注释里出现。
-6. **图标资产再生成**：改设计 → `go run ./tools/genicon`（在仓库根目录跑），产出 3 主题 ico + web logo，不要手工改二进制资产。
+7. **图标资产再生成**：改设计 → `go run ./tools/genicon`（在仓库根目录跑），产出 3 主题 ico + web logo，不要手工改二进制资产。
 
 ## 本地环境
 
@@ -189,53 +195,62 @@ docker build -t websearch-mcpserver .
 ## 提交与发布卫生
 
 1. **推送前必须按功能 rebase 压缩**（硬规则）：分支历史按功能聚合成少量提交（如 PR 引入层 / 安全加固层 / 功能层 / 文档层各一个），不推"一堆 WIP 碎提交"。吸收外部 PR 时保留原作者（`git commit --author`），功能分组用 `git checkout <src> -- <paths>` 按路径重建，每步过 `go build ./...`。
-2. **webui 分支只发预览版**：tag 形如 `vX.Y.Z-preview.N`，release.yml 检测 `-preview` 自动 `--prerelease` 并跳过 GHCR；不进 CHANGELOG 正式版本区（记 Unreleased/预览段），不打 `-registry` tag、不进 MCP Registry。
+2. **预览版只发预览 tag**：tag 形如 `vX.Y.Z-preview.N`，release.yml 检测 `-preview` 自动 `--prerelease` 并跳过 GHCR；不进 CHANGELOG 正式版本区（记 Unreleased/预览段），不打 `-registry` tag、不进 MCP Registry。
 3. **外部贡献吸收必须显式署名**（开源尊重，硬规则）：压缩聚合不能丢失作者归属——author 字段 + GitHub noreply 邮箱保证提交在 GitHub 上关联到贡献者账号与头像；相关 commit message 追加 `Credit: 来自 PR #N（作者 @handle）…` 标注来源；CHANGELOG（中英）与预览版 release notes 中必须致谢贡献者并列明其贡献范围。
 
-## 🔄 Handoff 摘要
+## 当前状态与活跃待办（2026-11-16）
 
-> 已完成任务的交接详情已归档至 `.handoff/archive/`（不入库）。此处只保留当前活跃任务、运维待办与待验证项。
+> 已完成任务的详细交接已归档到 `.handoff/archive/agents-md-handoff-snapshot-2026-11-16.md`（不入库）；各专题证据保留在 `.handoff/<topic>.md`。
 
-### i18n 治理（日志/MCP 描述/控制中心 语言模式 auto|zh|en）— done（2026-10-25，随 v3.10.2 发布）
+### 当前版本与未发布改动
 
-- **当前状态：** 三面（日志 / MCP 描述与参数 Schema / 控制中心）zh-en 双档已分三个提交落地（`d5f7780` 基础设施+日志+MCP、`7b1c246` 控制中心、`d51a0ea` 文档），并随 `v3.10.2` 发布（Release + GHCR + MCP Registry 三线就绪）；`language: auto|zh|en` 已进配置与样例
-- **实现要点：** `pkg/i18n` 基于 `nicksnyder/go-i18n/v2` + `golang.org/x/text/language`（原设计是 zh 当 key 的 Go map，评审后改为符号化 key + 外置 JSON）；文案住 `pkg/i18n/locales/<域>.<语言>.json`（log/mcp/dashboard/web）；调用形态 `log.*T(key, "name", v)` 与 `i18n.T`/`i18n.TCtx`；MCP 参数说明改为 `jsonschema:"mcp.param.*"` 并在注册时渲染输入 Schema（顺带修掉 `description,` 前缀透出给客户端的既有缺陷）；控制中心按 `Accept-Language` 每请求协商，`serveIndex` 改写 `<html lang>` 并把前端文案内联进页面（首帧即正确语言）
-- **防漏机制：** `pkg/i18n/catalog_test.go` 强制每个域 zh/en key 集合一致、同一 key 占位符集合一致、代码引用与目录条目双向一致；纯转发包装（key 由调用方给出）须显式登记 `dynamicKeyAllowlist` 并写理由
-- **验收：** `go build ./...`、`go vet ./...`、`gofmt -l` 干净；`go test -short -count=1 ./...` 全 44 包绿、`go test ./pkg/i18n/`（目录审计）绿；5 个前端 node 用例全 PASS；真机探针实测 `auto`/空值/未知值在本机（系统区域 zh-CN）解析为 `zh`、`zh`→zh、`en`→en，`Accept-Language: en-US`→en、`fr-FR` 回落配置值
-- **遗留（第四面）：已完成。** 工具**返回内容**里本服务自产的提示/告警/错误/进度已全部接入 i18n：`tool` 域（`mcp/`，121 条，`0268707`）、`fetch` 域（`pkg/fetch/**`，127 条，`2f18a0d`）、`provider` 域（`pkg/search/provider/**`，92 条，`7e16572`）、`search` 域（`pkg/search/{core,hybrid,adapter,apipool,engine}` + `pkg/llm` + `pkg/history` + `pkg/academic`，50 条，`1fac4e9`），共 390 条
-- **第四面口径（用户 2026-10-25 明确）：** 只治理**本服务自产**的提示/告警/错误文本；**网页正文、API 供应商返回的结果文本、上游库自带的中文串不治理**。结果记录骨架（`pkg/search/core/format_md.go` 的 `## 结果` / `**标题**` / `**url**` / `**内容**` / 日期注记 / `usage_note` 固定行）由 `contract_test.go` 固化，**保持不动**；`BuildUserPrompt` 的 LLM 提示词、`enhance` 的停用词与意图关键词表、`telemetry` / `antirobot` 的判类关键词表同属算法输入，也不动
-- **第四面的坑（改前必读）：** 翻译错误文案会打断三处按关键词判类的逻辑——`mcp/tool_search.go` 的 `isAntiBotFailure`（已改为中英并列）、`pkg/search/core/diagnostics.go` 的 `ClassifyFailure`、`pkg/telemetry/errorkind.go` 的 `ErrorKindNoResult` 等；改对应文案时必须同步补英文关键词或改用哨兵错误。另：`mcp/tool_academic.go` 的 `academicProviderErrorsFromError` 按中文前缀解析上游错误，**该前缀在仓库里无生产者（既有死路径）**，勿据其推断文案来源
-- **未纳入第四面：** `mcp/options.go` 三处 `panic`（启动期 stderr 诊断，非工具返回内容）
-- **详情指针：** [`.handoff/i18n-governance.md`](.handoff/i18n-governance.md)
+- 最新正式发布：`v3.10.7`（Release + GHCR + MCP Registry + npm 六包）；实验性 PDFium 后端随该版本落地。
+- `master` 在 `v3.10.7` 之后吸收了 PR #33：`cleanfetch` 对“仅标题/跳转导航”的远端结果继续走回退链（`3c5b5d1`，合并 `cbdaa7e`），已记入 CHANGELOG Unreleased，尚未打新版本 tag。
 
-### v3.10.1 发布后审查修复 — done（2026-10-25，v3.10.0 三线下架回收）
+### 待验证
 
-- **当前状态：** v3.10.0 发布次日审查发现 2 P1 + 7 P2，修复后以 `v3.10.1` 重发（Release + GHCR + MCP Registry 三线就绪）；v3.10.0 的 GitHub Release×2、远端/本地 tags、MCP Registry 条目（status=deleted）均已下架回收
-- **修复清单：** fetch_top_n 接 sitefetch GitHub 特判（JS 空壳误标反爬）、sitefetch 403/429 配额冷却（Retry-After / x-ratelimit-reset，封顶 10 分钟）、blob 路径逐段 PathEscape + www 前缀归一、pushed_at 越界守卫、GitHub 引擎引号感知截断（422 防护）、search_history 缓存命中补写、quota 双端点并行、历史条目 query 展示截断；提交 `c2e5a20`（fix）+ `548a6f9`（changelog），新增 7 个针对性测试
-- **审查遗留（未做，候选 roadmap）：** 全供应商把传输层错误也包 `KeyError` → `MarkInvalid` 30 分钟冷却，单 Key 供应商一次网络瞬断即 30 分钟不可用（tavily/exa/doubao 等老约定同款，属系统性问题）；smartsearch 统一检索（sources 参数：web/学术/file/wiki 分节聚合）方案已评审，推荐 Phase 1 = web+academic
-- **验收：** `go build`、`go vet`、全量 short 测试（42 包）、`golangci-lint --new-from-rev=v3.10.0` 0 issues
+- [ ] macOS `libpdfium.dylib` + purego smoke（Linux `.so` 已在 WSL 验证）
+- [ ] 真实 PDF 混合负载长跑：稳定性与内存
+- [ ] PDFium 独立 worker 隔离 C 层崩溃（当前为进程内实验性接入）
+- [ ] TinyFish / Keenable 二进制真网链路长期回归（限流阈值、结果质量）
+- [ ] i18n 控制中心真实浏览器走查（166 个 `data-i18n` 标记与 `t()` 渲染）
+- [ ] i18n 工具返回内容在 `language: en` 下真机走查（smartsearch / cleanfetch / pdf_parser / file_search / search_history）
+- [ ] 新引擎/新工具真实链路长期回归：验证码页频率、AnySearch 匿名档阈值、Google News 回源失败率、search_history 写入与 FTS 命中率
+- [ ] 平台整包真机走查剩余部分：按包内 README 启动，安装 `skills/websearch-mcp` 并确认工具清单与项目标签
+- [ ] `log_level` 与失败留痕真机复验：`error` 下无 info/debug 落盘，并发失败有 `search_failed` / `smartsearch_failed`
 
-### eco-absorb 供应商扩展批 — done（已随 v3.10.0 发布，后由 v3.10.1 修正接替）
+### 候选 / 未开工
 
-- **当前状态：** 已随 `v3.10.0` 正式发布（2026-10-24，Release + GHCR + MCP Registry 三线就绪）；发版前经两轴审查修复 4 处（LLM withDeadline 取更早者、search_history FTS5 特殊字符、history 优雅关闭、工具描述补试验性）
-- **关键证据：** 分支远端 head `3d78aa1`（本地 worktree 已删除）；TinyFish `/usage` 真机实测（total 随 start_after 过滤）；测试 Key 在 gitignored 的 `config.test.yaml` 与部署 `config.yaml`
-- **合入验证（2026-10-24）：** 21 个冲突文件逐个手工合并（CHANGELOG 把 Unreleased 留在 v3.9.1 之上、config/doc 列表同时容纳 yuanbao 与 tinyfish/keenable、`BuildApipoolMode`/`BuildHybridMode` 增补 pool 形参并同步调用点）；`go build ./...`、`go vet ./...`、`go test ./...` 全绿（39 包），`golangci-lint --new-from-rev` 修掉 errorlint / staticcheck 共 4 处后仅剩 CRLF 引起的 gofmt 误报
-- **文档同步：** CHANGELOG 中英 v3.10.0、roadmap N6 归档、dashboard/configuration/search 文档中英同步；合入时另补了跨批次一致性：源开关与默认值速查表、`apipool.engines`/`weights` 列表、README 引擎清单同时列上 yuanbao 与 tinyfish/keenable（TinyFish/Keenable 无独立 mode，不进模式表）
-- **详情指针：** [`.handoff/eco-absorb-providers.md`](.handoff/eco-absorb-providers.md)
-- **路线图权威：** [docs/optimization-roadmap.md](docs/optimization-roadmap.md) N 系列（N1-N6 已归档；智谱 preset 评审后不做——消耗套餐额度）
+- PDFium 加载路线对比（进程内 / 独立 worker / 启动预加载 / 短生命周期 / 纯 Go 替代），按首解与热解延迟、内存、畸形存活率、部署复杂度出结论；见 `docs/optimization-roadmap.md` P1。
+- 供应商传输层错误统一包 `KeyError` → 30 分钟冷却：单 Key 供应商一次网络瞬断即不可用（系统性问题）。
+- smartsearch 统一检索 `sources`（web/学术/file/wiki 分节聚合）已评审，推荐 Phase 1 = web + academic。
+- 搜索质量闭环暂缓项：D4 citation/untrusted 边界、D6 垂直源、D7 配置分层、D8 tracing 与显式 DI；D3 剩余 hybrid 包装 goroutine 与 cleanfetch 统一预算。
+- 上游限流导致的并发失败入口侧治理；缓存空闲连接参数（`ConnMaxIdleTime` / `MaxIdleConns`）复核。
 
-### shortcut-sync — done（随 v3.9.1 发布）
+### 运维待办（本机）
 
-- **当前状态：** 已合入 master（`7c854c8`）并随 `v3.9.1` 发布；本地部署已升级，桌面快捷方式启动时自动刷新为内容哈希图标
-- **关键证据：** `syncDashboardShortcut` 统一 `start`/`open`/`install`；逐项校验 `.lnk` 目标/参数/工作目录/图标路径与索引；`off`/控制台关闭时删除已知位置；真机覆盖坏链、篡改、exe 重命名、中文路径
-- **验收：** `go test ./...`、`go test -race -short -p 1 ./...`、golangci-lint 0 issues
-- **详情指针：** [`.handoff/shortcut-sync.md`](.handoff/shortcut-sync.md)
+- 部署目录 `D:\tool\websearch-mcpserver`，2026-11-05 从旧构建升级到 `v3.10.4` 并迁移配置；启动为 Startup `WebSearchMCP.lnk` → `wscript autostart.vbs`（隐藏窗口、脱离当前 shell 的 Job Object）。
+- 配置沿用旧行为：`dashboard.enabled: false`，port 8338 / apipool / anysearch → tavily → exa；备份 `websearch-mcpserver.exe.bak-pre-v3.10.4`、`config.yaml.bak-pre-v3.10.4`。
+- 升级到 `v3.10.7` 后的配置与整包走查仍待做；迁移细节见归档快照。
 
-### github-reddit-access — done（GitHub 已随 v3.10.0 落地、v3.10.1 修正；Reddit 整线放弃，N7 归档）
+### 发布红线
 
-- **当前状态：** GitHub 引擎 + cleanfetch 仓库/blob 特判 + 失败回退已随 `v3.10.0` 发布（v3.10.0 已下架，现行版本 `v3.10.1`）；Reddit 经评审整线放弃（官方公告进入关停周期，收益期 < 5 个月），调研结论留档 roadmap N7
-- **验收结果：** GitHub 零 Key 匿名 + PAT 双模、429/403 冷却（Retry-After / x-ratelimit-reset）、blob 走 contents API、搜索失败回 Bing `site:github.com`、抓取失败回 webfetch→Jina、typed-nil 防护（InitGithubEngine 返回接口类型）——真机全部验证通过
-- **详情指针：** [`.handoff/github-reddit-access.md`](.handoff/github-reddit-access.md)
+- tag 必须 annotated（Release 正文取 tag message）；预览版仅 `vX.Y.Z-preview.N`，不进正式 CHANGELOG / GHCR / MCP Registry。
+- `-registry` 独立 tag、钉同一 commit、不与版本 tag 同推；同版本不可复用，duplicate 走幂等分支并显式 warning；回收流程 base + registry 双删后重打。
+- `-npm` 独立 tag，六包按平台包 → CLI → dsh 顺序发；OIDC trusted publishing，勿改回 `workflow_call`。
+- 含中文断言的测试包加 `zz_lang_pin_test.go`；改 i18n 后必须用 `LANG=en_US.UTF-8 LC_ALL=en_US.UTF-8 go test -short ./...` 复验。
+
+### 已完成议题索引
+
+| 议题 | 主要证据 / 交接 |
+|---|---|
+| PDFium 后端 / 本地 PDF | `.handoff/pdf-parser-backends.md`、`docs/pdf-parser.md`、`bench/pdfcorpus/` |
+| i18n 四面治理 | `.handoff/i18n-governance.md` |
+| 外部 PR 吸收（#30/#31、#33） | `.handoff/eco-absorb-providers.md`；#33 见 CHANGELOG Unreleased |
+| GitHub 引擎 / Reddit 调研 | `.handoff/github-reddit-access.md`、`docs/optimization-roadmap.md` N7 |
+| 控制中心快捷方式 | `.handoff/shortcut-sync.md` |
+| 本机环境 / grok CLI | `.handoff/local-env-and-grok-cli.md`（v3.10.2 时期，部署现状以上方运维待办为准） |
+| 历史发布 / 回收 / 整包 | `.handoff/archive/agents-md-handoff-snapshot-2026-11-16.md` |
 
 ## 本机 Windows 原生部署维护约定
 
@@ -249,21 +264,7 @@ docker build -t websearch-mcpserver .
 - PZXM 只维护迁出说明和本项目路径索引，不再存放本服务的运行脚本、配置或日常验收记录。
 - 实际操作、验收分层、恢复步骤与限制见 [`docs/local/maintenance.md`](docs/local/maintenance.md)；每次正式切换在 `docs/local/acceptance/` 留一份可追溯记录。
 
-### 运维待办
-
-- 本机实例于 2026-10-26 迁移至 Windows 原生进程，目前使用官方 v3.10.3，生产地址为 `http://127.0.0.1:8348/mcp`；运行配置、凭证副本与数据位于被 Git 忽略且受 ACL 保护的 `runtime/`。启停、状态、备份、升级和 Docker 回退入口见 [`docs/local/maintenance.md`](docs/local/maintenance.md)，迁移验收与实际限制见 [`docs/local/acceptance/2026-10-26-windows-native.md`](docs/local/acceptance/2026-10-26-windows-native.md)。
-- **v3.10.0 下架记录（2026-10-25）：** GitHub Release `v3.10.0` / `v3.10.0-registry` 已删、远端与本地 tags 已删、MCP Registry 经 `registry-status.yml` 置 `deleted`（工作流日志复核：列表余 3.10.1 无 3.10.0）。GHCR 的 `v3.10.0` 镜像 tag 未删（历史版本镜像一律保留，与 3.9.x 同口径）
-- **发布流程教训（2026-10-24）：** `-registry` tag 推送不可重复——MCP Registry 同版本二次 publish 报 400 duplicate（首次已成功发布即占位）。误发版本用 `mcp-publisher status --status deleted`（已建 `.github/workflows/registry-status.yml` 运维工作流，OIDC 认证）下架；重发同版本 tag 必须钉同一 commit（构建可复现，产物 sha256 与 registry 元数据逐一致时可不重 publish）。registry 约束：`status active` 不允许携带 message
-- **发布流程教训（2026-10-25）：** 发版 tag 必须用 annotated tag（`git tag -a vX.Y.Z -m "变更日志"`）——release.yml 的 Release 正文取自 tag message，轻量 tag 会得到空正文（v3.10.1 曾中招，后用 `gh release edit --notes-file` 补救）。版本回收重编时，CHANGELOG 与 Release 日志把被回收版本的内容与修复合并为一个条目交付，不保留已下架版本的独立条目
-- 误发的 `v3.10.0-preview.1` 远端与本地 tag 已删除。MCP Registry 缺 `v3.6.1`/`v3.6.2` 的 `-registry` tag。
-
-### 待验证
-
-- [ ] tinyfish/keenable 经二进制真网链路长期回归（限流阈值、结果质量；当前仅有 curl 实测 + 单测）
-- [ ] i18n 控制中心真实浏览器走查：166 个 `data-i18n` 标记、`applyI18n` 与 `t()` 渲染在真实页面上的观感与交互（本批只有标记解析校验 + 运行时单测 + 服务端注入冒烟，无浏览器工具）
-- [ ] i18n 工具返回内容的真机走查：在 `language: en` 下跑一遍 smartsearch / cleanfetch / pdf_parser / file_search / search_history，确认工具输出里无残留中文（本批只有渲染探针 + 目录审计 + 全量单测）
-- [ ] `mcp` 包的测试语言依赖顺序：`initTestLogger` 里的 `i18n.Configure(i18n.Zh)` 只在部分测试文件调用，`pdf_task_test.go` / `client_attribution_test.go` 等断言中文文案的用例靠「先跑的文件已把语言钉成 zh」才通过；建议加 `TestMain` 统一钉住
-- [ ] 新引擎/新工具真实链路长期回归：验证码页频率、anysearch 匿名档阈值、googlenews 回源失败率、search_history 写入与 FTS 命中率
+正式切换记录按日期保存在 [本机部署验收](docs/local/acceptance/) 中。
 
 ## Agent skills
 

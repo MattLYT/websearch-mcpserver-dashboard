@@ -37,12 +37,11 @@ stdio 二进制与 HTTP 服务使用同一配置 schema（`config.example.yaml` 
 |----|-------------|-------------------------------|
 | 配置是否必需 | `start` **必须**能读到配置文件 | **可选**：未找到文件时用内存默认值（`mode: engine`，Bing/学术默认开） |
 | `-c` / `WEBSEARCH_CONFIG` 指向不存在的文件 | 报错退出 | 报错退出（不会静默回落到默认值） |
-| `port` | 监听端口（默认 8338），admin / SearXNG 依赖 | **忽略**（不监听 HTTP） |
+| `port` | 监听端口（默认 8338），admin / 控制台依赖 | **忽略**（不监听 HTTP） |
 | `host` | 监听地址（默认 `127.0.0.1`，只绑本机） | **忽略**（不监听 HTTP） |
 | `auth_token` | 业务端点鉴权 token（空 = 不鉴权） | **忽略**（stdio 无 HTTP 暴露面） |
 | 日志控制台 | stdout | **stderr**（文件日志仍为 `websearch.log`） |
 | 进程管理 | `start`/`stop`/`kill`、refcount、PID、Windows `install` | 无；由 MCP 客户端拉起/结束进程 |
-| SearXNG `/searxng/search` | 有 | 无 |
 
 **推荐最小配置（stdio，零 Key）**：
 
@@ -84,6 +83,21 @@ network: china              # 学术适配区域 china / international；不切�
 rate_limit:
   per_sec: 3                # 每秒请求数上限（默认 3）
   per_min: 60               # 每分钟请求数上限（默认 60）
+
+# 进程内并发准入（默认开启；只约束并发，不改变单次请求的结果）
+# 满额时在 queue_wait_ms 内排队，预算耗尽返回“服务繁忙”，
+# 避免突发调用把 goroutine、socket 与页缓冲堆在进程里。
+limits:
+  max_inflight: 4           # 并发 tools/call 上限（默认 4）；0=默认，负数=不限制
+  max_outbound: 12          # 并发出站请求（搜索/抓取）上限（默认 12）；0=默认，负数=不限制
+  queue_wait_ms: 2000       # 满额后的排队预算（默认 2000）；0=默认，负数=立即失败
+
+# 内存回收策略（默认 off：完全沿用 Go 运行时默认值）
+# balanced: GOGC=75，空闲 60s 且堆 >16MB 时 FreeOSMemory 归还系统
+# aggressive: GOGC=40，空闲 10s 且堆 >4MB 即归还；limit_mb 同时设置软内存上限
+memory:
+  mode: off                 # off / balanced / aggressive
+  limit_mb: 0               # >0 时设置 Go 软内存上限（GOMEMLIMIT 语义）
 
 # 屏蔽站点（对所有搜索引擎生效）
 black_list_host:
@@ -167,7 +181,7 @@ yuanbao:
 # TinyFish Search/Fetch API（mode=apipool 需显式加入 engines；hybrid 有 Key 自动参与）
 # 免费额度：搜索 12000 次/天（30 请求/分钟）、fetch 1000 URL/天（150 URL/分钟，
 # 按成功抓取的 URL 计数），均 00:00 UTC 重置。仅 Key 档，无匿名档。
-# fetch 能力接入 cleanfetch 远端抓取链（mcp_hub.fetch_mode 非 off 时优先消耗，按 URL 计数）。
+# fetch 能力接入 cleanfetch 远端抓取链（mcp_hub.fetch_mode 非 off 时作为托管 MCP 之后的兜底，按 URL 计数）。
 tinyfish:
   enabled: true             # API 源开关；false 保留 api_key/sk_list
   api_key: ""               # TinyFish API Key（https://docs.tinyfish.ai）
@@ -196,6 +210,21 @@ so360:
   # per_sec: 3              # 每秒限流（默认 3）
   # per_min: 60             # 每分钟限流（默认 60）
   # safe_search: 0          # 安全搜索：0=关, 1/2=开（secure=1）
+
+# 搜狗引擎（sogou.com，中文第三索引，无需 Key、无需代理，2026-11-20 出口实测可用）
+sogou:
+  enabled: false            # 总开关（默认 false）
+  blocked: []               # 搜狗专用屏蔽（与 black_list_host 合并）
+  # per_sec: 2              # 每秒限流（默认 2）
+  # per_min: 30             # 每分钟限流（默认 30）
+
+# Mojeek 引擎（mojeek.com，独立英文索引，无需 Key；altcha PoW 自动求解）
+mojeek:
+  enabled: false            # 总开关（默认 false）
+  blocked: []               # Mojeek 专用屏蔽（与 black_list_host 合并）
+  # per_sec: 1              # 每秒限流（默认 1）
+  # per_min: 20             # 每分钟限流（默认 20）
+  # safe_search: 0          # 安全搜索：0=关, 1/2=开（safe=1）
 
 # Wikipedia 引擎（MediaWiki API，零 Key，参考型来源；需代理）
 wikipedia:
@@ -282,6 +311,7 @@ cache:
   # enabled: true            # 不设置时默认关闭（v3.5.0 起）；显式 true 启用
   # storage_path: ""         # 未配置时默认 exe 同目录 cache/websearch-cache.db
   cleanup_interval: 30      # 清理间隔（分钟），最大 360
+  max_open_conns: 2         # SQLite 连接池上限（默认 2，上限 32）；每条连接自带约 2 MB 页缓存
 
 # 搜索历史（默认关闭；FTS5 全文检索「自己查过的东西」）
 # 启用后每次 smartsearch 成功自动写入 query + 结果快照（标题/URL/截断摘要，最多 20 条/次），
@@ -290,6 +320,7 @@ cache:
 #   enabled: true             # 显式 true 启用；关闭时不建库、不注册工具
 #   storage_path: ""          # 未配置时默认 exe 同目录 history/search-history.db
 #   retention_days: 30        # 保留天数，默认 30；过期行每小时自动清理
+#   max_open_conns: 1         # SQLite 连接池上限（默认 1，上限 32）
 
 # 本机控制中心（默认关闭；仅被动记录真实调用，不主动探测，不保存完整查询或 URL）
 # 推荐用独立配置文件 dashboard.yaml 管理（主配置同目录，样例见 dashboard.example.yaml）：
@@ -300,12 +331,13 @@ cache:
 #   enabled: false
 #   storage_path: "./data/dashboard.db"
 #   retention_days: 30       # 明细保留天数；每日汇总长期保留
+#   max_open_conns: 1        # 遥测库 SQLite 连接池上限（默认 1，上限 32）
 #   secrets_path: "./data/dashboard-secrets.json" # 私密覆盖文件，不回显 Key
 #   config_path: ""          # 独立配置文件路径；空 = 主配置同目录 dashboard.yaml
-#   admin_password: ""       # 写操作口令（明文）；与 admin_password_sha256 二选一
-#   admin_password_sha256: "" # 写操作口令（SHA-256 十六进制）
+#   admin_password: ""       # 管理操作口令（明文）；与 admin_password_sha256 二选一
+#   admin_password_sha256: "" # 管理操作口令（SHA-256 十六进制）
 #   allowed_networks: []     # 只读放行网段（CIDR/裸 IP）；空 = 仅本机 loopback
-#   write_allowed_networks: [] # 独立写白名单；空/非法 = 仅 loopback，仍需管理员口令
+#   write_allowed_networks: [] # 独立操作白名单；空/非法 = 仅 loopback
 #   quotas:
 #     reset: monthly         # monthly / weekly / daily / none（仅手动重置）
 #     reset_day: 1           # monthly 的每月重置日（1-28）
@@ -333,7 +365,7 @@ cleanfetch:
   max_fetch_size_mb: 10     # HEAD 预检最大文件大小（MB），超过拒绝抓取（默认 10）；也是 fetch_top_n 单条正文字节上限
   use_system_proxy: false   # 自动使用系统代理（环境变量+注册表），默认 false
   auto_proxy: true          # 原生 cleanfetch/PDF 抓取自动跟随全局代理（含系统代理检测），默认 true；false = 强制直连
-  max_retries: 3            # 最大重试次数（仅 429/502/503），默认 3
+  max_retries: 1            # 最大重试次数（上游对 429/502/503 与传输错误重试），默认 1
 
 # PDF 解析工具（默认关闭，独立于 cleanfetch）
 # MinerU AI 增强（可选）：有 Token 用精准 API（远程 URL，≤200MB/600页），无 Token 用 Agent 轻量 API（本地文件，≤10MB/20页）
@@ -350,6 +382,13 @@ pdf_parser:
   # mineru_page_limit: 600   # 精准 API 单任务页数上限（默认 600，对齐 MinerU 官方限制）
   # mineru_page_batch_size: 0 # 本地裁切回退的自动分批大小：0=不分批（超上限即拒绝）；10-200=每批页数，串行提交
   # mineru_page_budget: 0    # 单次调用 MinerU 页数预算（0=等于 mineru_page_limit）；耗尽时返回已解析部分并提示续读
+  # 实验性：PDFium 动态库文本后端（可选）
+  # 把 pdfium.dll（Windows）或 libpdfium.so（Linux）放到 exe 同目录即可；
+  # 动态库按需加载，缺失/加载失败时自动回退纯 Go 解析。
+  # pdfium:
+  #   enabled: true           # 三态：省略=自动检测（库存在则启用 fallback）；true=强制启用；false=关闭
+  #   path: ""                # 相对路径按 exe / exe/third_party/pdfium/<架构> / 配置目录 / 配置目录/third_party/pdfium/<架构> 依次查找；空=平台默认文件名
+  #   mode: fallback          # fallback=本地库失败后试一次；primary=优先 PDFium（实验性）
 
 # Everything 本地文件检索（file_search 工具，可选；仅 Windows + Everything HTTP Server）
 # 注意：任何 Linux 发行版不建议启用，除非 WSL 下显式配置 everything.url 指向 Windows 宿主；非 Windows 且未显式配置 url 时不会探测、工具不暴露。
@@ -371,6 +410,7 @@ pdf_parser:
 #   max_size: 10          # 全局最大结果数（按 score 排序后截断），0 = 不限
 #   show_meta: true       # 输出中显示引擎来源和相关性分数（默认 true）
 #   enhance: true         # 本地评分增强（RRF 融合 + 词汇对齐 + 域名品质 + 多层 Boost + 阀值过滤），默认 true
+#   primary_source_boost: true # 数据/统计意图下的官方一手源加分（FirstData 式权威层级），默认 true
 #   relevance_threshold: 0.05  # 增强后相关性阀值，低于此值过滤（Top-1 保护），默认 0.05
 #   inline_max_chars: 32768    # 渲染响应内联字符上限，超限整体落盘临时文件（cleanfetch.file_output_dir 目录下
 #                              # search-*.md，保留 7 天）；响应内保留溯源头/统计/路径/读取提示/失败清单。
@@ -382,7 +422,7 @@ pdf_parser:
 #   mmr:                       # MMR 多样性重排（打散同话题高相似结果）
 #     enabled: true            # 总开关（默认 true）
 #     lambda: 0.7              # 相关性-多样性权衡系数 [0,1]，越高越偏相关性（默认 0.7）
-#     target_count: 0          # MMR 后目标条数，0 = 不额外截断
+#     target_count: 0          # MMR 后目标条数，0 = 跟随 max_size（默认 max_size 上限；max_size 不限时不额外截断）
 #   engines:              # 按引擎名配置（引擎名: tavily_api, exa, baidu_api, baidu, so360, bing, google, duckduckgo, anysearch, doubao, yuanbao）
 #     tavily_api:
 #       min_score: 0.5    # Tavily API 最低相关性分数阈值（0 = 不过滤）
@@ -426,9 +466,13 @@ pdf_parser:
 #       weight: 1.0
 
 # MCP Hub 零 Key 级联（可选，mode=mcphub 时作为搜索引擎）
-# fetch_mode 非 off 时，cleanfetch 远端抓取链按「供应商 fetch API（tinyfish/keenable，
-# 优先消耗按 URL 计数的免费额度）→ 同一批 MCP server」顺序抓取
+# fetch_mode 非 off 时，cleanfetch 远端抓取链按「同一批 MCP server（会渲染 JS，优先）、
+# 再供应商 fetch API（tinyfish/keenable，纯 HTTP 抓取）」顺序抓取
 # （需 cleanfetch.enabled=true；mode=mcphub 时复用搜索 hub）
+# 注意：托管 MCP 的 exa/anysearch 与 apipool 的同名供应商指向同一上游服务的不同入口
+# （前者多走匿名档、按出口 IP 限流；后者用你配置的 Key），两者额度口径独立但共用出口 IP。
+# 调用上游时透传入站 MCP 请求的 User-Agent（agent 宿主的真实 UA）；
+# stdio、后台任务或 UA 非法时回退内置桌面 UA。
 # mcp_hub:
 #   enabled: true
 #   strategy: priority      # priority（默认，稳定优先）/ round-robin（跨请求轮转起始 server）
@@ -444,8 +488,8 @@ pdf_parser:
 #                           # 未配置 api_key/sk_list 走匿名档；鉴权失败换下一把 Key，连接/超时冷却并级联
 #     - name: parallel      # 可选 Key: https://platform.parallel.ai/
 #     - name: anysearch     # 可选 Key: https://www.anysearch.com/console/api-keys
-#     - name: exa           # 默认需代理；可选 Key: https://dashboard.exa.ai/api-keys
-#     - name: firecrawl     # 默认需代理；可选 Key: https://www.firecrawl.dev/app/api-keys
+#     - name: exa           # 有代理则走代理、无代理直连；可选 Key: https://dashboard.exa.ai/api-keys
+#     - name: firecrawl     # 有代理则走代理、无代理直连；可选 Key: https://www.firecrawl.dev/app/api-keys
 
 # Apipool 模式配置（可选，mode=apipool 时生效）
 # apipool:
@@ -467,6 +511,10 @@ pdf_parser:
 #     exa: 1200
 #     doubao: 500
 #     yuanbao: 0          # 后付费源默认不参与加权起始；显式配正数才会被加权选中
+#   mcphub_fallback: true # 把 mcp_hub 托管 MCP 级联作为后备补充源（默认 false）：
+#                         # 追加在已配置供应商之后、baidu_web 之前；无 Key 也能提供额外匿名用量
+#   mcphub_dedupe: true   # 跳过与 apipool 已启用供应商同源的托管 server（默认 true），
+#                         # 例如 apipool 已有 anysearch/exa 时，mcphub 不再重复请求，避免叠加 IP 限流
 
 # 日志滚动
 log:
@@ -510,15 +558,16 @@ log:
 
 > 本文只覆盖安全要点；**完整配置参考**（含 `shortcut` 快捷方式落位、`brand.footer` 关于块、全部键的默认值）见 [dashboard.md](dashboard.md)。
 
-### 访问与写操作模型
+### 访问与操作权限
 
 | 场景 | 规则 |
 |------|------|
 | 读取（页面 + 只读 API） | 默认仅本机 loopback；`dashboard.allowed_networks` 显式放行的网段只读 |
-| 写操作（设置 / 密钥 / 重启 / 清缓存 / 额度重置与修正） | **默认仅 loopback**；显式 `dashboard.write_allowed_networks` 可放行指定来源；所有来源仍须 `X-Admin-Password` 头，已配置用户名时还须匹配 `X-Admin-User` |
-| 管理员口令 | 只能配置在 `dashboard.yaml`（`admin_password` 明文或 `admin_password_sha256` 十六进制），**WebUI 无法读取或修改**；未配置 = 所有写端点禁用（安全的默认） |
+| 免密运行态操作 | 解除单源或全部路由冷却、强刷 Tavily / TinyFish 官方额度、清搜索缓存、清空搜索历史、清理过期或全部合规临时抓取文件、手动重探 Everything、代理连通检查、单源试搜、单 URL 试抓。直接调用免密 POST 只需通过操作来源校验。默认仅 loopback，允许 `dashboard.write_allowed_networks` 中的显式来源。 |
+| 验密的管理操作 | 设置保存与备份恢复、密钥管理、重启、额度重置与修正、查看 Everything 完整索引范围。须通过页面/API 访问边界和操作来源校验，并提供 `X-Admin-Password`。已配置用户名时还需 `X-Admin-User`。 |
+| 管理员口令 | 只能配置在 `dashboard.yaml`（`admin_password` 明文或 `admin_password_sha256` 十六进制），WebUI 无法读取或修改。未配置时，验密操作禁用。 |
 
-- 两份白名单均接受 CIDR 或裸 IP；任一条目非法时，该白名单**整体回退为仅 loopback**（fail-closed）。读白名单 `allowed_networks` 不授予写权限，写白名单 `write_allowed_networks` 不替代页面/API 的读取访问门槛，也不替代管理员口令。
+- 两份白名单均接受 CIDR 或裸 IP，任一条目非法时该白名单整体回退 loopback。实际连接来源决定访问权限。在浏览器内打开页面和执行操作应同时满足两份白名单要求。只在操作白名单中的来源可以直接调用九个免密 POST 端点。免密端点拒绝浏览器跨站请求，无 `Origin` 的原生调用仍检查 `RemoteAddr`。可能消耗供应商额度的诊断须确认后执行。
 - Docker 固定发布到宿主回环，如 `-p 127.0.0.1:8338:8338`。宿主浏览器请求在容器内可能表现为 bridge 网关；须以服务端实际看到的请求来源 IP 为准，`docker inspect` 的网关地址只供核对，不能单独作为已实测的访问来源。需要宿主写入时，只把这个实测地址的 `/32` 同时加入读/写白名单，不放行整个 bridge 子网。
 
 ```yaml
@@ -592,7 +641,7 @@ dashboard:
 | `port` | 8338 | stop/kill/status 无配置时也用此端口 |
 | `mode` | engine | 按模式组合允许源；不可用时仅可使用已启用回退，AnySearch 无 Key 可走匿名档 |
 | `baidu.enabled` / `tavily.enabled` / `exa.enabled` / `anysearch.enabled` / `doubao.enabled` / `yuanbao.enabled` / `tinyfish.enabled` / `keenable.enabled` | true（省略） | API 源独立开关；false 保留 Key，约束所有模式；AnySearch 匿名档同受约束 |
-| `dashboard.write_allowed_networks` | [] | 独立写白名单；默认仅 loopback；非法条目整体 fail-closed，仍需管理员口令 |
+| `dashboard.write_allowed_networks` | [] | 运行态和验密操作的独立来源白名单。默认仅 loopback，非法条目使白名单整体回退 loopback。 |
 | `mcp_resources` | true | MCP Resource 观测开关：`search://capabilities` 与 `search://health`，只读、不含密钥、不占工具槽位 |
 | `mcp_stateless` | false | MCP 无状态 HTTP 模式：每个 POST 独立处理、免会话握手，便于水平扩展；GET SSE 返回 405 |
 | `baidu.web_enabled` | false | 百度网页搜索引擎默认禁用（实测被 CAPTCHA 识别），出口 IP 干净时可显式开启 |
@@ -600,9 +649,16 @@ dashboard:
 | `doubao.icp_host_only` | false | 仅 Global：true 限国内 ICP 备案站点，false 不限制；Custom 不使用 |
 | `rate_limit.per_sec` | 3 | 全局限流 |
 | `rate_limit.per_min` | 60 | 全局限流 |
+| `limits.max_inflight` | 4 | 并发 `tools/call` 上限；0=默认，负数=不限制 |
+| `limits.max_outbound` | 12 | 并发出站搜索/抓取上限；0=默认，负数=不限制 |
+| `limits.queue_wait_ms` | 2000 | 满额排队预算；0=默认，负数=立即失败 |
+| `memory.mode` | off | `off` 沿用 Go 默认 / `balanced` GOGC=75 空闲 60s 归还 / `aggressive` GOGC=40 空闲 10s 归还（2C2G 推荐） |
+| `memory.limit_mb` | 0 | >0 时设置 Go 软内存上限；0 = 不设 |
 | `apipool.strategy` | round-robin | `round-robin` 跨请求轮转供应商 / `priority` 固定优先级顺序 / `weighted` 加权随机 |
 | `apipool.engines` | [anysearch, baidu, tavily, exa] | 供应商优先级顺序，网页引擎兜底始终在末尾；`doubao`/`yuanbao`/`tinyfish`/`keenable` 不在默认列表，有 Key（keenable 也可无 Key）时显式加入 |
 | `apipool.weights` | anysearch=30000, baidu=1500, tavily=1200, exa=1200, doubao=500, yuanbao=0, tinyfish=1200, keenable=800 | weighted 策略单 Key 权重，实际权重按可用 Key 数累加；豆包 500 对齐免费档每月积分；元宝默认 0（后付费源不参与加权起始，需显式配权重）；TinyFish 1200 对齐免费搜索 12000 次/天，Keenable 800 为 public 免 Key 档 |
+| `apipool.mcphub_fallback` | false | 把 mcp_hub 托管 MCP 级联作为后备补充供应商，追加在已配置供应商之后、baidu_web 之前 |
+| `apipool.mcphub_dedupe` | true | 跳过与 apipool 已启用供应商同源的托管 server（anysearch/exa），避免同一出口 IP 叠加限流 |
 | `doubao.version` | global | Global / Custom；两版并发走 hybrid，适配器内不提供 both |
 | `doubao.num_results` | 10 | Global 最大 20；Custom 最大 50 |
 | `doubao.time_range` | "" | Custom 默认时间范围；MCP 请求级 `time_range` 优先（映射 OneDay/OneWeek/OneMonth/OneYear） |
@@ -644,7 +700,7 @@ dashboard:
 | `cleanfetch.max_fetch_size_mb` | 10 | HEAD 预检阈值；也是 `fetch_top_n` 单条正文字节上限 |
 | `cleanfetch.use_system_proxy` | false | 自动使用系统代理（环境变量+注册表） |
 | `cleanfetch.auto_proxy` | true | 原生 cleanfetch/PDF 抓取自动跟随全局代理；false = 强制直连（不影响 API 供应商的 `proxy.api_providers`） |
-| `cleanfetch.max_retries` | 3 | 仅对 429/502/503 重试 |
+| `cleanfetch.max_retries` | 1 | 上游对 429/502/503 与传输错误的重试次数；失败页会在约 2s 后进入回退链 |
 | `pdf_parser.enabled` | false | 独立于 cleanfetch |
 | `pdf_parser.max_pages` | 20 | 省略 pages 时一次最多解析的页数；单个 pages 区间宽度上限 1000 页 |
 | `pdf_parser.mineru_model` | pipeline | pipeline / vlm |
@@ -654,15 +710,23 @@ dashboard:
 | `pdf_parser.mineru_page_limit` | 600 | 精准 API 单任务页数上限；请求超出时触发本地 qpdf 裁切回退 |
 | `pdf_parser.mineru_page_batch_size` | 0 | 裁切回退自动分批大小：0=不分批；10-200=每批页数（1-9 视为 0，>200 收敛到 200） |
 | `pdf_parser.mineru_page_budget` | 0 | 单次调用 MinerU 页数预算（0=等于 page_limit）；预算耗尽返回已解析部分并提示续读页码 |
+| `pdf_parser.pdfium.enabled` | 自动 | 三态：省略=自动检测（库存在则启用 fallback）；true=强制启用；false=关闭 |
+| `pdf_parser.pdfium.path` | 平台默认 | `pdfium.dll` / `libpdfium.so`；相对路径按 exe 目录、exe/third_party/pdfium/&lt;架构&gt;、配置目录、配置目录/third_party/pdfium/&lt;架构&gt; 依次查找 |
+| `pdf_parser.pdfium.mode` | fallback | fallback=本地库失败后试一次 PDFium；primary=优先 PDFium（实验性），失败后回退本地库 |
 | `smartsearch.show_meta` | true | 输出中显示引擎来源和相关性分数 |
 | `smartsearch.fetch_top_n` | 0 | 服务端默认抓取正文条数（agent 未传 `fetch_top_n` 参数时生效）；默认 0 = 与旧版一致不抓取，1-5 = 一次搜索即含正文（API 引擎走原文传参快速路径，网页引擎内部抓取） |
 | `smartsearch.enhance` | true | 本地评分增强 |
+| `smartsearch.primary_source_boost` | true | 数据/统计意图下的官方一手源加分（FirstData 式权威层级，`.gov`/`.gov.cn`、世界银行、IMF 等）；false = 关闭该分支 |
 | `smartsearch.relevance_threshold` | 0.05 | 增强后相关性阀值 |
 | `smartsearch.inline_max_chars` | 32768 | 渲染响应内联字符上限；超限整体落盘临时文件（fetchdata/ 下 search-*.md，保留 7 天，响应内留路径与失败清单）。0 = 默认值，负数 = 禁用落盘 |
 | `smartsearch.off_topic_guard` | shadow | off-topic 整桶守卫模式：shadow 只记录不丢弃 / enforce 整桶丢弃并透出 / off 关闭 |
 | `smartsearch.engine_timeout_sec` | 10 | 单引擎软超时（秒）：超时引擎按 `timeout` 进失败清单，其余引擎结果照常返回；负数 = 只依赖请求 ctx 死线 |
 | `so360.enabled` | false | 360 搜索引擎（so.com，中文第二索引，零 Key、国内直连可用；2026-10-06 出口实测） |
 | `so360.blocked` | [] | 360 专用屏蔽域名（与 black_list_host 合并） |
+| `sogou.enabled` | false | 搜狗搜索引擎（sogou.com，中文第三索引，零 Key、国内直连可用；2026-11-20 出口实测；antispider 拦截透传为该引擎失败） |
+| `sogou.blocked` | [] | 搜狗专用屏蔽域名（与 black_list_host 合并） |
+| `mojeek.enabled` | false | Mojeek 搜索引擎（mojeek.com，独立英文索引，零 Key；altcha PoW 挑战自动求解并缓存 `chllg`） |
+| `mojeek.blocked` | [] | Mojeek 专用屏蔽域名（与 black_list_host 合并） |
 | `wikipedia.enabled` | false | Wikipedia 引擎（MediaWiki API，零 Key，参考型来源；需代理，2026-10-06 出口实测） |
 | `wikipedia.lang` | zh | 语言版本 |
 | `google_news.enabled` | false | Google News RSS 引擎（零 Key 新闻索引，带结构化发布日期；需代理，2026-10-06 出口实测；跳转链接自动回源发布方 URL） |
@@ -676,9 +740,12 @@ dashboard:
 | `smartsearch.mmr.lambda` | 0.7 | 相关性-多样性权衡系数 |
 | `cache.enabled` | false | 不设置时默认关闭（v3.5.0 起）；显式 true 启用（storage_path 默认 exe 同目录 cache/websearch-cache.db） |
 | `cache.cleanup_interval` | 30 (min) | 最大 360 |
+| `cache.max_open_conns` | 2 | SQLite 连接池上限；<=0 取默认，上限 32。每条连接自带一份页缓存（SQLite 默认 2 MB） |
 | 缓存过期 | 6 小时 | 基于最近命中时间，硬编码不可配置 |
 | `log.max_size` | 1 (MB) | |
 | `log.max_age` | 1 (day) | |
+
+PDFium 是实验性可选后端：平台整包会在 `third_party/pdfium/<架构>/` 携带标准动态库，服务按需懒加载、进程内串行调用，主程序保持纯 Go / 无 CGO / MIT。省略 `enabled` 时自动检测，库存在即启用 fallback；`fallback` 先走 ledongthuc，失败后尝试一次 PDFium，再进入 guard/MinerU 链路；`primary` 先走 PDFium，失败后回退 ledongthuc。该开关同时影响 `cleanfetch` 与 `pdf_parser` 的本地 PDF 文本路径。自动检测模式下库缺失保持静默；显式 `enabled: true` 时缺失或加载失败会记一次告警。PDFium 的 C 层崩溃无法被 Go recover，生产部署建议把动态库放在独立 worker 中；当前实现是进程内实验性接入。
 
 配置 MinerU Token 后，本地 `pdf_parser` 默认在 PDF 旁做整本精准归档。`max_pages` 继续约束远程/文本提取请求；`mineru_page_budget` 限制每次新增本地解析页数，本地 `mineru_page_batch_size: 0` 则按单任务页限分批。关闭远程 PDF 开关或 OCR 回退不会禁止本地精准上传。
 

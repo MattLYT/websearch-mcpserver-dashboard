@@ -3,7 +3,8 @@
 # 发布矩阵拆分：本工作流只构建容器 linux/amd64 + linux/arm64（closes #4）。
 # GitHub Release 不含 linux-arm64 / windows-arm64 二进制；MCP mcpb 跟 Release 四平台。
 #
-# Trigger: 普通 semver tag（v3.4.0）推 GHCR；发完后再打的 -registry 后缀不重复推镜像
+# Trigger: 普通 semver tag（v3.4.0）推 GHCR；发完后再打的 -registry / -npm
+#   后缀不重复推镜像（前者发 MCP Registry，后者发 npm 包，都只复用 base Release 产物）
 #   - Go 交叉编译在 Dockerfile BUILDPLATFORM 阶段完成；QEMU 仅用于安装 qpdf
 #   - 失败不影响 GitHub Release / MCP Registry 工作流
 
@@ -15,6 +16,15 @@ on:
       - 'v*'
       - '!v*-registry'
       - '!v*-preview*'
+      - '!v*-npm'
+  # 补发 / 重跑某个版本的镜像。版本必须是普通 semver tag（如 v3.10.7）；
+  # 不用于 -registry / -npm / 预览 tag。
+  workflow_dispatch:
+    inputs:
+      version:
+        description: 'Version tag to build (e.g. v3.10.7)'
+        required: true
+        type: string
 
 permissions:
   contents: read
@@ -23,9 +33,11 @@ permissions:
 jobs:
   docker:
     name: Build & push GHCR image
-    # -registry 后缀不重复推镜像；预览 tag（如 v3.6.0-preview.1）不推官方镜像
-    if: ${{ !endsWith(github.ref_name, '-registry') && !contains(github.ref_name, '-preview') }}
+    # -registry / -npm 后缀不重复推镜像；预览 tag（如 v3.6.0-preview.1）不推官方镜像
+    if: ${{ !endsWith(github.ref_name, '-registry') && !contains(github.ref_name, '-preview') && !endsWith(github.ref_name, '-npm') }}
     runs-on: ubuntu-latest
+    env:
+      VERSION: ${{ inputs.version || github.ref_name }}
     steps:
       - name: Checkout
         uses: actions/checkout@v4
@@ -43,15 +55,27 @@ jobs:
           username: ${{ github.actor }}
           password: ${{ secrets.GITHUB_TOKEN }}
 
+      # GHCR 要求仓库名全小写；metadata-action 会转小写，但 cache ref 不会，
+      # 这里统一解析一次。
+      - name: Resolve image name
+        id: image
+        run: echo "name=ghcr.io/${GITHUB_REPOSITORY,,}" >> "$GITHUB_OUTPUT"
+
+      # 与 Release 整包 / MCPB / npm 平台包共用同一脚本与固定 chromium/8152，
+      # 保证镜像里的 PDFium 版本和校验和一致。Dockerfile 只挑 TARGETARCH 对应的一份。
+      - name: Fetch bundled PDFium libraries
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: bash third_party/pdfium/fetch.sh linux-x64 linux-arm64
+
       - name: Docker metadata
         id: meta
         uses: docker/metadata-action@v5
         with:
-          # metadata-action 会自动转小写（GHCR 仓库名不含大写字母）
-          images: ghcr.io/${{ github.repository }}
+          images: ${{ steps.image.outputs.name }}
           tags: |
-            type=semver,pattern={{version}}
-            type=semver,pattern={{major}}.{{minor}}
+            type=semver,pattern={{version}},value=${{ env.VERSION }}
+            type=semver,pattern={{major}}.{{minor}},value=${{ env.VERSION }}
           flavor: |
             latest=auto
 
@@ -64,8 +88,33 @@ jobs:
           push: true
           provenance: false
           build-args: |
-            VERSION=${{ github.ref_name }}
+            VERSION=${{ env.VERSION }}
           tags: ${{ steps.meta.outputs.tags }}
           labels: ${{ steps.meta.outputs.labels }}
-          cache-from: type=gha
-          cache-to: type=gha,mode=max
+          # 本工作流只由 tag / 手动补发触发，而 type=gha 的缓存按 ref 隔离、tag 之间互不可见
+          # （master 不跑 Docker，也没有可回退的分支作用域）。实测连续三个 tag 导入的
+          # cache manifest 各不相同、零命中，且 69 个 buildkit 条目白占约 2.4GB 配额。
+          # 改用镜像仓库作缓存后端：跨 tag 共享，且完全不占 Actions 缓存配额。
+          cache-from: type=registry,ref=${{ steps.image.outputs.name }}:buildcache
+          cache-to: type=registry,ref=${{ steps.image.outputs.name }}:buildcache,mode=max
+
+      # 运行层实测镜像内容，避免「Dockerfile 写了 COPY、实际镜像里没有」。
+      # 两个架构都跑一次；arm64 走已配置的 QEMU。
+      - name: Verify bundled PDFium in image
+        env:
+          IMAGE: ${{ steps.image.outputs.name }}
+          VERSION: ${{ env.VERSION }}
+        run: |
+          set -euo pipefail
+          version="${VERSION#v}"
+          for platform in amd64 arm64; do
+            case "$platform" in
+              amd64) arch=linux-x64 ;;
+              arm64) arch=linux-arm64 ;;
+              *) echo "unsupported platform=$platform" >&2; exit 1 ;;
+            esac
+            echo "--- linux/$platform /app/third_party/pdfium/$arch ---"
+            docker run --rm --platform "linux/$platform" --entrypoint sh \
+              "$IMAGE:$version" -c \
+              "test -f /app/third_party/pdfium/$arch/libpdfium.so && ls -l /app/third_party/pdfium/$arch && cat /app/third_party/pdfium/$arch/VERSION"
+          done

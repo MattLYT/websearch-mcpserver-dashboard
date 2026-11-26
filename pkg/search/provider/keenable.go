@@ -93,32 +93,39 @@ func (k *KeenableSearchImpl) SearchRaw(query string) ([]core.SearchResult, error
 
 func (k *KeenableSearchImpl) search(ctx context.Context, query string) ([]core.SearchResult, error) {
 	endpoint := k.baseURL + "/search"
-	req := client.DefaultClient.R().
-		SetContext(ctx).
+	req := client.Request(ctx).
 		SetHeader("Content-Type", "application/json").
 		SetBody(keenableSearchReq{Query: query, Mode: "pro", MaxResults: k.limit})
 	var key string
+	finish := func(bool) {}
 	if k.usePublic() {
 		endpoint += "/public"
 		req.SetHeader("X-Keenable-Title", keenableAppTitle)
 	} else {
-		key = k.keys.Next()
+		requestCtx, selectedKey, release, err := k.keys.searchKey(ctx, k.name, query)
+		if err != nil {
+			return nil, err
+		}
+		key, finish = selectedKey, release
+		req.SetContext(requestCtx)
 		req.SetHeader("X-API-Key", key)
 	}
 	var resp keenableSearchResp
 	res, err := req.SetResult(&resp).Post(endpoint)
+	finish(res != nil && res.RawResponse != nil)
 	if err != nil {
 		if k.usePublic() {
 			return nil, fmt.Errorf("%s: %w", i18n.T("provider.keenable.call_failed"), err)
 		}
-		return nil, &KeyError{Key: key, Err: fmt.Errorf("%s: %w", i18n.T("provider.keenable.call_failed"), err)}
+		// 传输层失败与 key 无关（超时/DNS/连接重置），不冷却 key
+		return nil, NewKeyError(KeyErrorTransport, key, fmt.Errorf("%s: %w", i18n.T("provider.keenable.call_failed"), err))
 	}
 	if res.StatusCode() != http.StatusOK {
 		err := errors.New(i18n.T("provider.keenable.bad_status", "Status", res.StatusCode()))
-		if !k.usePublic() && res.StatusCode() == http.StatusUnauthorized {
-			return nil, &KeyError{Key: key, Err: err}
+		if k.usePublic() {
+			return nil, err
 		}
-		return nil, err
+		return nil, NewKeyError(keyErrorKindByStatus(res.StatusCode()), key, err)
 	}
 	if len(resp.Results) == 0 {
 		return nil, errors.New(i18n.T("provider.keenable.empty_content"))
@@ -145,8 +152,7 @@ func (k *KeenableSearchImpl) search(ctx context.Context, query string) ([]core.S
 // 仅能抓已索引 URL；live=true 时从源站实抓并可抓未索引页。
 func (k *KeenableSearchImpl) Fetch(ctx context.Context, rawURL string, maxChars int) (string, error) {
 	endpoint := k.baseURL + "/fetch"
-	req := client.DefaultClient.R().
-		SetContext(ctx).
+	req := client.Request(ctx).
 		SetQueryParam("url", rawURL)
 	if k.live {
 		req.SetQueryParam("live", "true")
@@ -154,19 +160,32 @@ func (k *KeenableSearchImpl) Fetch(ctx context.Context, rawURL string, maxChars 
 	if maxChars > 0 {
 		req.SetQueryParam("max_chars", strconv.Itoa(maxChars))
 	}
+	var key string
 	if k.usePublic() {
 		endpoint += "/public"
 		req.SetHeader("X-Keenable-Title", keenableAppTitle)
 	} else {
-		req.SetHeader("X-API-Key", k.keys.Next())
+		var ok bool
+		if key, ok = k.keys.NextUsable(); !ok {
+			return "", NoKeyError(k.name)
+		}
+		req.SetHeader("X-API-Key", key)
 	}
 	var resp keenableFetchResp
 	res, err := req.SetResult(&resp).Get(endpoint)
 	if err != nil {
-		return "", fmt.Errorf("%s: %w", i18n.T("provider.keenable.fetch_call_failed"), err)
+		if k.usePublic() {
+			return "", fmt.Errorf("%s: %w", i18n.T("provider.keenable.fetch_call_failed"), err)
+		}
+		// 传输层失败与 key 无关（超时/DNS/连接重置），不冷却 key
+		return "", NewKeyError(KeyErrorTransport, key, fmt.Errorf("%s: %w", i18n.T("provider.keenable.fetch_call_failed"), err))
 	}
 	if res.StatusCode() != http.StatusOK {
-		return "", errors.New(i18n.T("provider.keenable.fetch_bad_status", "Status", res.StatusCode()))
+		err := errors.New(i18n.T("provider.keenable.fetch_bad_status", "Status", res.StatusCode()))
+		if k.usePublic() {
+			return "", err
+		}
+		return "", NewKeyError(keyErrorKindByStatus(res.StatusCode()), key, err)
 	}
 	text := strings.TrimSpace(resp.Content)
 	if text == "" {
@@ -186,7 +205,7 @@ func (k *KeenableSearchImpl) MergeContent(query string, results []core.SearchRes
 	buf.Grow(1024 * len(results))
 	buf.WriteString(core.MDSearchHeader(query, len(results)))
 	for i, val := range results {
-		if core.ShowMeta {
+		if core.ShowMetaEnabled() {
 			buf.WriteString(core.FormatMDScore(i+1, val.Title, val.Url, val.Engine, core.FormatScore(val.Score), core.FormatDateSource(val.PublishDate, val.DateSource), val.Content))
 		} else {
 			buf.WriteString(core.FormatMD(i+1, val.Title, val.Url, val.Content))

@@ -37,12 +37,11 @@ The stdio binary uses the same config schema as the HTTP service (`config.exampl
 |------|-------------|-------------------------------|
 | Config required? | `start` **must** load a config file | **Optional**: if no file is found, in-memory defaults apply (`mode: engine`, Bing/academic on) |
 | `-c` / `WEBSEARCH_CONFIG` points to a missing file | Error and exit | Error and exit (does not silently fall back to defaults) |
-| `port` | Listen port (default 8338); admin / SearXNG depend on it | **Ignored** (no HTTP listener) |
+| `port` | Listen port (default 8338); admin / console depend on it | **Ignored** (no HTTP listener) |
 | `host` | Listen address (default `127.0.0.1`, loopback only) | **Ignored** (no HTTP listener) |
 | `auth_token` | Bearer token for business endpoints (empty = no auth) | **Ignored** (stdio has no HTTP surface) |
 | Console logs | stdout | **stderr** (file log remains `websearch.log`) |
 | Process management | `start`/`stop`/`kill`, refcount, PID, Windows `install` | None; the MCP client starts/stops the process |
-| SearXNG `/searxng/search` | Yes | No |
 
 **Recommended minimal config (stdio, zero keys):**
 
@@ -85,6 +84,21 @@ network: china              # Academic adapter region; not web-source selection 
 rate_limit:
   per_sec: 3                # Requests per second (default 3)
   per_min: 60               # Requests per minute (default 60)
+
+# In-process admission control (enabled by default; bounds concurrency only)
+# When full, calls queue for queue_wait_ms and then fail with "server busy",
+# so a burst cannot pile goroutines, sockets and page buffers into the process.
+limits:
+  max_inflight: 4           # concurrent tools/call calls (default 4); 0 = default, negative = unlimited
+  max_outbound: 12          # concurrent outbound search/fetch requests (default 12); 0 = default, negative = unlimited
+  queue_wait_ms: 2000       # queue budget when full (default 2000); 0 = default, negative = fail fast
+
+# Memory reclamation policy (default off: Go runtime defaults, unchanged)
+# balanced: GOGC=75, FreeOSMemory after 60s idle with heap >16MB
+# aggressive: GOGC=40, FreeOSMemory after 10s idle with heap >4MB; limit_mb also sets a soft limit
+memory:
+  mode: off                 # off / balanced / aggressive
+  limit_mb: 0               # >0 sets a Go soft memory limit (GOMEMLIMIT semantics)
 
 # Blocked sites (applies to all search engines)
 black_list_host:
@@ -170,7 +184,7 @@ yuanbao:
 # TinyFish Search/Fetch API (mode=apipool requires explicit engines entry; hybrid auto-joins when keyed)
 # Free allowance: search 12,000/day (30 req/min), fetch 1,000 URLs/day (150 URLs/min,
 # counted per successfully fetched URL), reset at 00:00 UTC. Keyed tier only, no anonymous tier.
-# Its fetch capability joins the cleanfetch remote-fetch chain (preferred when mcp_hub.fetch_mode is on, per-URL counting).
+# Its fetch capability joins the cleanfetch remote-fetch chain as a fallback behind hosted MCP (per-URL counting).
 tinyfish:
   enabled: true             # API source switch; false keeps api_key/sk_list stored
   api_key: ""               # TinyFish API key (https://docs.tinyfish.ai)
@@ -198,6 +212,21 @@ so360:
   # per_sec: 3              # Rate limit per second (default 3)
   # per_min: 60             # Rate limit per minute (default 60)
   # safe_search: 0          # Safe search: 0=off, 1/2=on (sends secure=1)
+
+# Sogou engine (sogou.com, third Chinese index, no key, no proxy needed; verified reachable from a CN egress on 2026-11-20)
+sogou:
+  enabled: false            # Master switch (default false)
+  blocked: []               # Sogou-specific blocked domains (merged with black_list_host)
+  # per_sec: 2              # Rate limit per second (default 2)
+  # per_min: 30             # Rate limit per minute (default 30)
+
+# Mojeek engine (mojeek.com, independent English index, no key; altcha PoW solved in-process)
+mojeek:
+  enabled: false            # Master switch (default false)
+  blocked: []               # Mojeek-specific blocked domains (merged with black_list_host)
+  # per_sec: 1              # Rate limit per second (default 1)
+  # per_min: 20             # Rate limit per minute (default 20)
+  # safe_search: 0          # Safe search: 0=off, 1/2=on (sends safe=1)
 
 # Wikipedia engine (MediaWiki API, keyless, reference-type source; needs proxy)
 wikipedia:
@@ -285,6 +314,7 @@ cache:
   # enabled: true            # Unset → disabled by default (since v3.5.0); set true to enable
   # storage_path: ""         # Unset → exe sibling dir cache/websearch-cache.db
   cleanup_interval: 30      # Cleanup interval (minutes), max 360
+  max_open_conns: 2         # SQLite pool cap (default 2, hard ceiling 32); each connection keeps its own ~2 MB page cache
 
 # Search history (disabled by default; FTS5 full-text over "what you already searched")
 # When enabled, every successful smartsearch writes the query + result snapshot
@@ -294,6 +324,7 @@ cache:
 #   enabled: true             # explicit true to enable; when off no DB is created and the tool is not registered
 #   storage_path: ""          # Unset → exe sibling dir history/search-history.db
 #   retention_days: 30        # retention days, default 30; expired rows are cleaned hourly
+#   max_open_conns: 1         # SQLite pool cap (default 1, hard ceiling 32)
 
 # Local control center (off by default; passive real-call telemetry only, no active probes,
 # raw queries/URLs are never stored). Prefer a separate dashboard.yaml next to the main config
@@ -305,11 +336,13 @@ cache:
 #   enabled: false
 #   storage_path: "./data/dashboard.db"
 #   retention_days: 30       # Detail retention; daily aggregates are retained
+#   max_open_conns: 1        # telemetry SQLite pool cap (default 1, hard ceiling 32)
 #   secrets_path: "./data/dashboard-secrets.json" # Private overlay; keys are never returned
 #   config_path: ""          # Overlay file path; empty = dashboard.yaml next to the main config
-#   admin_password: ""       # Write-operation password (plaintext); or use the SHA-256 form
-#   admin_password_sha256: "" # Write-operation password (lowercase hex SHA-256)
+#   admin_password: ""       # Admin password (plaintext); or use the SHA-256 form
+#   admin_password_sha256: "" # Admin password (lowercase hex SHA-256)
 #   allowed_networks: []     # Read-only CIDR/IP allowlist; empty = loopback only
+#   write_allowed_networks: [] # Independent operation allowlist; empty/invalid = loopback only
 #   quotas:
 #     reset: monthly         # monthly / weekly / daily / none (manual reset only)
 #     reset_day: 1           # Day of month for the monthly reset (1-28)
@@ -337,7 +370,7 @@ cleanfetch:
   max_fetch_size_mb: 10     # HEAD pre-check max file size (MB), reject above (default 10); also the per-result byte cap for fetch_top_n
   use_system_proxy: false   # Auto-use system proxy (env vars + Windows registry), default false
   auto_proxy: true          # Native cleanfetch/PDF fetches follow the global proxy (including system-proxy detection), default true; false = force direct
-  max_retries: 3            # Max retries (429/502/503 only), default 3
+  max_retries: 1            # Max retries (upstream retries 429/502/503 and transport errors), default 1
 
 # PDF parser (disabled by default, independent of cleanfetch)
 # MinerU AI enhancement (optional): with Token uses Standard API (remote URL, ≤200MB/600 pages), without Token uses Agent API (local file, ≤10MB/20 pages)
@@ -354,12 +387,20 @@ pdf_parser:
   # mineru_page_limit: 600   # Standard API per-task page limit (default 600, per MinerU official docs)
   # mineru_page_batch_size: 0 # Auto batch size for local crop fallback: 0=no batching (over-limit rejected); 10-200=pages per batch, submitted serially
   # mineru_page_budget: 0    # MinerU page budget per call (0=same as mineru_page_limit); on exhaustion returns parsed part with continuation hint
+  # Experimental: optional PDFium dynamic-library text backend
+  # Put pdfium.dll (Windows) or libpdfium.so (Linux) next to the executable;
+  # the library is loaded lazily and the built-in Go parser is used when it is missing or fails to load.
+  # pdfium:
+  #   enabled: true           # tri-state: omitted=auto-detect (fallback when the library exists); true=force; false=off
+  #   path: ""                # relative paths search exe / exe/third_party/pdfium/<arch> / config / config/third_party/pdfium/<arch> in order; empty=platform default
+  #   mode: fallback          # fallback=try once after the built-in parser fails; primary=PDFium first (experimental)
 
 # Search result filtering and output format (optional)
 # smartsearch:
 #   max_size: 10          # Global max results (truncated by score), 0 = unlimited
 #   show_meta: true       # Show engine source and relevance score in output (default true)
 #   enhance: true         # Local scoring enhancement (RRF fusion + lexical alignment + domain quality + boosts + threshold), default true
+#   primary_source_boost: true # Official primary-source boost for data/statistics intents (FirstData-style authority tiers), default true
 #   relevance_threshold: 0.05  # Relevance threshold after enhancement; below this is filtered (Top-1 protected), default 0.05
 #   inline_max_chars: 32768    # Inline char limit for the rendered response; over the limit the whole result is dumped to a
 #                              # temp file (search-*.md under cleanfetch.file_output_dir, kept 7 days). The response keeps
@@ -373,7 +414,7 @@ pdf_parser:
 #   mmr:                       # MMR diversity re-ranking (breaks up same-topic similar results)
 #     enabled: true            # Master switch (default true)
 #     lambda: 0.7              # Relevance-diversity tradeoff [0,1], higher = more relevance (default 0.7)
-#     target_count: 0          # Target count after MMR, 0 = no extra truncation
+#     target_count: 0          # Target count after MMR, 0 = follow max_size (capped at max_size by default; no extra truncation when max_size is unlimited)
 #   engines:              # Per-engine config (names: tavily_api, exa, baidu_api, baidu, so360, bing, google, duckduckgo, anysearch, doubao, yuanbao)
 #     tavily_api:
 #       min_score: 0.5    # Tavily API minimum relevance score threshold (0 = no filter)
@@ -417,9 +458,14 @@ pdf_parser:
 #       weight: 1.0
 
 # Keyless MCP Hub cascade (optional; search engine when mode=mcphub)
-# When fetch_mode is not off, the cleanfetch remote-fetch chain tries provider fetch APIs first
-# (tinyfish/keenable, consuming their per-URL free allowances), then the same MCP servers
+# When fetch_mode is not off, the cleanfetch remote-fetch chain tries the MCP servers first
+# (they render JS), then provider fetch APIs (tinyfish/keenable, plain HTTP fetching)
 # (requires cleanfetch.enabled=true; in mode=mcphub it reuses the search hub)
+# Note: the hosted MCP exa/anysearch and the same-named apipool providers point at different
+# entrances of the same upstream (the former usually the anonymous per-egress-IP tier, the
+# latter your configured key); allowances are separate but share the egress IP.
+# Outbound calls forward the inbound MCP request's User-Agent (the agent host's real UA);
+# stdio, background work, or an invalid UA falls back to the built-in desktop UA.
 # mcp_hub:
 #   enabled: true
 #   strategy: priority      # priority (default, stability first) / round-robin
@@ -458,6 +504,10 @@ pdf_parser:
 #     exa: 1200
 #     doubao: 500
 #     yuanbao: 0          # Pay-as-you-go source stays out of weighted starts unless given a positive weight
+#   mcphub_fallback: true # use the mcp_hub hosted-MCP cascade as a backup source (default false):
+#                         # appended after configured providers and before baidu_web; keyless extra capacity
+#   mcphub_dedupe: true   # skip hosted servers already covered by an apipool provider (default true),
+#                         # e.g. anysearch/exa already in apipool, so the same egress IP is not double-counted
 
 # Log rotation
 
@@ -521,10 +571,11 @@ Academic search filters registered sources using request-level `engines` before 
 | Scenario | Rule |
 |----------|------|
 | Reads (pages + read-only APIs) | Loopback only by default; networks explicitly listed in `dashboard.allowed_networks` get read-only access |
-| Writes (settings / keys / restart / cache clear / quota reset & adjust) | **Loopback only by default**; explicit `dashboard.write_allowed_networks` permits specified sources; every write still requires `X-Admin-Password`, plus matching `X-Admin-User` when a username is configured |
-| Admin password | Configured only in `dashboard.yaml` (`admin_password` plaintext or `admin_password_sha256` hex); **the WebUI can never read or modify it**; unset password = all write endpoints disabled (secure default) |
+| Password-free runtime operations | Release one or all routing cooldowns, refresh official Tavily / TinyFish usage, clear the search cache, clear search history, clean expired or all eligible temporary fetch files, recheck Everything, check proxy connectivity, test one search source, and test one fetch URL. Direct calls to password-free POST endpoints require only the operation source check. Loopback-only by default, with explicit peers allowed by `dashboard.write_allowed_networks`. |
+| Authenticated administration | Save settings, restore backups, manage keys, restart, reset or adjust quota, and view the full Everything index scope. Requests must pass both the page/API access gate and the operation source check. Send the correct `X-Admin-Password` and `X-Admin-User` when configured. |
+| Admin password | Configured only in `dashboard.yaml` (`admin_password` plaintext or `admin_password_sha256` hex). The WebUI cannot read or change it. An unset password disables authenticated operations. |
 
-- Both allowlists accept CIDRs or bare IPs. Any invalid entry **falls that entire allowlist back to loopback-only** (fail-closed). `allowed_networks` does not grant writes; `write_allowed_networks` does not replace the page/API read-access gate or the admin password.
+- Both allowlists accept CIDRs or bare IPs. An invalid entry makes its entire list fall back to loopback. The actual connection peer determines access. Using the console in a browser requires both allowlists. Peers on the operation allowlist alone can directly call the nine password-free POST endpoints. Password-free endpoints reject cross-origin browser requests. Native requests without an `Origin` header still use the `RemoteAddr` check. Diagnostics that may consume provider quota require confirmation.
 - Docker: keep the host publication fixed to loopback, for example `-p 127.0.0.1:8338:8338`. Host-browser connections may appear as a bridge gateway inside the container. Use the request source IP actually observed by the server; the gateway from `docker inspect` is only a cross-check, not proof of the request source. For host writes, put only that observed address as a `/32` in both allowlists, never the whole bridge subnet.
 
 ```yaml
@@ -598,7 +649,7 @@ dashboard:
 | `port` | 8338 | stop/kill/status also use this port when no config |
 | `mode` | engine | Selects permitted sources; only enabled fallbacks can be used, while keyless AnySearch can use its anonymous tier |
 | `baidu.enabled` / `tavily.enabled` / `exa.enabled` / `anysearch.enabled` / `doubao.enabled` / `yuanbao.enabled` / `tinyfish.enabled` / `keenable.enabled` | true (omitted) | Independent API source switches; false keeps keys and applies to every mode, including anonymous AnySearch |
-| `dashboard.write_allowed_networks` | [] | Independent write allowlist; loopback-only by default; invalid entries fail closed; admin password still required |
+| `dashboard.write_allowed_networks` | [] | Independent source allowlist for runtime and authenticated operations. Loopback-only by default. An invalid entry makes the entire list fall back to loopback. |
 | `mcp_resources` | true | MCP Resource observability toggle: `search://capabilities` and `search://health`, read-only, secret-free, no tool slot |
 | `mcp_stateless` | false | Stateless MCP HTTP mode: each POST handled independently, no session handshake, easier horizontal scaling; GET SSE returns 405 |
 | `baidu.web_enabled` | false | Baidu web search engine disabled by default (CAPTCHA-blocked in testing); may be enabled explicitly with clean egress IPs |
@@ -606,9 +657,16 @@ dashboard:
 | `doubao.icp_host_only` | false | Global only: true restricts to China ICP-filed sites; false is unrestricted; unused by Custom |
 | `rate_limit.per_sec` | 3 | Global rate limit |
 | `rate_limit.per_min` | 60 | Global rate limit |
+| `limits.max_inflight` | 4 | Concurrent `tools/call` cap; 0 = default, negative = unlimited |
+| `limits.max_outbound` | 12 | Concurrent outbound search/fetch cap; 0 = default, negative = unlimited |
+| `limits.queue_wait_ms` | 2000 | Queue budget when full; 0 = default, negative = fail fast |
+| `memory.mode` | off | `off` keeps Go defaults / `balanced` GOGC=75, reclaim after 60s idle / `aggressive` GOGC=40, reclaim after 10s idle (recommended for 2C2G) |
+| `memory.limit_mb` | 0 | >0 sets a Go soft memory limit; 0 = unset |
 | `apipool.strategy` | round-robin | `round-robin` rotates provider across requests / `priority` fixed order / `weighted` weighted-random |
 | `apipool.engines` | [anysearch, baidu, tavily, exa] | Provider priority order, web-engine fallback always last; `doubao`/`yuanbao`/`tinyfish`/`keenable` are not in the default list — add them explicitly when you have a key (keenable may also run keyless) |
 | `apipool.weights` | anysearch=30000, baidu=1500, tavily=1200, exa=1200, doubao=500, yuanbao=0, tinyfish=1200, keenable=800 | weighted per-key weights, accumulated by available key count; doubao 500 matches the free-tier monthly credits; yuanbao defaults to 0 (pay-as-you-go source stays out of weighted starts unless configured); tinyfish 1200 matches its 12,000 searches/day free tier and keenable 800 its keyless public tier |
+| `apipool.mcphub_fallback` | false | Use the mcp_hub hosted-MCP cascade as a backup provider, appended after configured providers and before baidu_web |
+| `apipool.mcphub_dedupe` | true | Skip hosted servers already covered by an apipool provider (anysearch/exa) so the same egress IP is not double-counted |
 | `doubao.version` | global | Global / Custom; concurrent both goes through hybrid, not inside the adapter |
 | `doubao.num_results` | 10 | Global max 20; Custom max 50 |
 | `doubao.time_range` | "" | Custom default; MCP request-level `time_range` wins (mapped to OneDay/OneWeek/OneMonth/OneYear) |
@@ -650,7 +708,7 @@ dashboard:
 | `cleanfetch.max_fetch_size_mb` | 10 | HEAD pre-check threshold; also the per-result byte cap for `fetch_top_n` |
 | `cleanfetch.use_system_proxy` | false | Auto-use system proxy (env vars + Windows registry) |
 | `cleanfetch.auto_proxy` | true | Native cleanfetch/PDF fetches follow the global proxy; false = force direct (independent of the API-provider `proxy.api_providers` switch) |
-| `cleanfetch.max_retries` | 3 | Only retries on 429/502/503 |
+| `cleanfetch.max_retries` | 1 | Upstream retries for 429/502/503 and transport errors; a failed page enters the fallback chain after about 2s |
 | `pdf_parser.enabled` | false | Independent of cleanfetch |
 | `pdf_parser.max_pages` | 20 | Max pages parsed per call when pages is omitted; a single pages range is capped at 1000 pages wide |
 | `pdf_parser.mineru_model` | pipeline | pipeline / vlm |
@@ -660,15 +718,23 @@ dashboard:
 | `pdf_parser.mineru_page_limit` | 600 | Standard API per-task page limit; requests beyond it trigger the local qpdf crop fallback |
 | `pdf_parser.mineru_page_batch_size` | 0 | Auto batch size for crop fallback: 0=no batching; 10-200=pages per batch (1-9 treated as 0, >200 clamped to 200) |
 | `pdf_parser.mineru_page_budget` | 0 | MinerU page budget per call (0=same as page_limit); on exhaustion returns the parsed part and suggests continuation pages |
+| `pdf_parser.pdfium.enabled` | auto | Tri-state: omitted=auto-detect (fallback when the library exists); true=force; false=off |
+| `pdf_parser.pdfium.path` | platform default | `pdfium.dll` / `libpdfium.so`; relative paths search the exe dir, exe/third_party/pdfium/&lt;arch&gt;, the config dir, then config/third_party/pdfium/&lt;arch&gt; |
+| `pdf_parser.pdfium.mode` | fallback | fallback=try PDFium once after the built-in parser fails; primary=PDFium first (experimental), then the built-in parser |
 | `smartsearch.show_meta` | true | Show engine source and relevance score in output |
 | `smartsearch.fetch_top_n` | 0 | Server-side default body-fetch count (applies when the agent omits `fetch_top_n`); default 0 = no fetch (same as before), 1-5 = one search returns full text (API engines use the fast path, web engines fetch internally) |
 | `smartsearch.enhance` | true | Local scoring enhancement |
+| `smartsearch.primary_source_boost` | true | Official primary-source boost for data/statistics intents (FirstData-style authority tiers: `.gov`/`.gov.cn`, World Bank, IMF, etc.); false disables this branch |
 | `smartsearch.relevance_threshold` | 0.05 | Relevance threshold after enhancement |
 | `smartsearch.inline_max_chars` | 32768 | Inline char limit for the rendered response; over the limit the whole result is dumped to a temp file (search-*.md under fetchdata/, kept 7 days; the response keeps path and failure list). 0 = default, negative = disable dumping |
 | `smartsearch.off_topic_guard` | shadow | Off-topic bucket guard mode: shadow logs without dropping / enforce drops the whole bucket and reports / off disables |
 | `smartsearch.engine_timeout_sec` | 10 | Per-engine soft timeout (seconds): a timed-out engine is reported as `timeout` in the failure list while other engines still return results; negative = rely on the request ctx deadline only |
 | `so360.enabled` | false | 360 search engine (so.com, second Chinese index, keyless, direct-connect reachable from CN; verified 2026-10-06) |
 | `so360.blocked` | [] | 360-specific blocked domains (merged with black_list_host) |
+| `sogou.enabled` | false | Sogou search engine (sogou.com, third Chinese index, keyless, direct-connect reachable from CN; verified 2026-11-20; antispider blocks surface as that engine's failure) |
+| `sogou.blocked` | [] | Sogou-specific blocked domains (merged with black_list_host) |
+| `mojeek.enabled` | false | Mojeek search engine (mojeek.com, independent English index, keyless; altcha PoW challenges are solved in-process and `chllg` is cached) |
+| `mojeek.blocked` | [] | Mojeek-specific blocked domains (merged with black_list_host) |
 | `wikipedia.enabled` | false | Wikipedia engine (MediaWiki API, keyless, reference-type source; needs proxy, verified 2026-10-06) |
 | `wikipedia.lang` | zh | Language edition |
 | `google_news.enabled` | false | Google News RSS engine (keyless news index with structured dates; needs proxy, verified 2026-10-06; redirect links are resolved to publisher URLs) |
@@ -682,9 +748,12 @@ dashboard:
 | `smartsearch.mmr.lambda` | 0.7 | Relevance-diversity tradeoff |
 | `cache.enabled` | false | Unset → disabled by default (since v3.5.0); set true to enable (storage_path defaults to exe sibling dir cache/websearch-cache.db) |
 | `cache.cleanup_interval` | 30 (min) | Max 360 |
+| `cache.max_open_conns` | 2 | SQLite pool cap; <=0 uses the default, hard ceiling 32. Each connection keeps its own page cache (SQLite default 2 MB) |
 | Cache expiry | 6 hours | Based on last hit time, hardcoded |
 | `log.max_size` | 1 (MB) | |
 | `log.max_age` | 1 (day) | |
+
+PDFium is an experimental optional backend: platform archives ship a standard library under `third_party/pdfium/<arch>/`; it is loaded lazily and calls are serialized in-process, while the main program stays pure Go / CGO-free / MIT. When `enabled` is omitted, the library is auto-detected and fallback activates when it exists. `fallback` runs ledongthuc first and tries PDFium once on failure before the guard/MinerU chain; `primary` runs PDFium first and falls back to ledongthuc. The switch affects the local PDF text path in both `cleanfetch` and `pdf_parser`. Auto-detection stays silent when the library is missing; an explicit `enabled: true` logs one warning on a missing library or load failure. PDFium C-level crashes cannot be recovered by Go; production deployments should put the library in a separate worker. The current integration is in-process and experimental.
 
 With a MinerU token, local `pdf_parser` calls default to whole-document precise archival beside the PDF. `max_pages` continues to limit remote/text-extraction requests; `mineru_page_budget` limits new local pages per call and `mineru_page_batch_size: 0` uses the task page limit for local batches. Disabling remote PDF mode or OCR fallback does not disable local precise uploads.
 

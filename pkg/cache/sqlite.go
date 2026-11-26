@@ -1,8 +1,10 @@
 package cache
 
 import (
+	"context"
 	"database/sql"
 	"encoding/json"
+	"errors"
 	"fmt"
 	"os"
 	"path/filepath"
@@ -14,8 +16,18 @@ import (
 	_ "modernc.org/sqlite"
 )
 
+// ErrStaleGeneration 本次写入被代次守卫作废（Clear() 与写入并发，写入按设计丢弃）。
+// 调用方应视其为正常竞态（errors.Is 判定后静默/调试级处理），不作错误噪音上抛。
+// 稳定哨兵，文本不本地化。
+var ErrStaleGeneration = errors.New("cache: stale generation")
+
 // DefaultTTL 缓存记录默认存活时长（写入时未指定 TTL 时的安全默认）。
 const DefaultTTL = 6 * time.Hour
+
+// DefaultMaxOpenConns 缓存库连接池默认上限。
+// WAL 下读并发、写由 SQLite 锁串行化，2 条足够让读写重叠；每个连接自带一份
+// 页缓存（SQLite 默认 2 MB），上限越大常驻内存越高。可用 cache.max_open_conns 调整。
+const DefaultMaxOpenConns = 2
 
 // TTLForFreshness 按 freshness 档位返回缓存 TTL：
 // day → 1h、week → 6h（默认）、month → 24h，未指定/其它取默认。
@@ -51,8 +63,16 @@ type Cache struct {
 	generation *int64
 }
 
-// New 创建缓存实例，自动建表
+// New 创建缓存实例，自动建表（连接池上限取 DefaultMaxOpenConns）。
 func New(storagePath string) (*Cache, error) {
+	return NewWithMaxOpenConns(storagePath, DefaultMaxOpenConns)
+}
+
+// NewWithMaxOpenConns 同 New，但显式指定连接池上限（<=0 取 DefaultMaxOpenConns）。
+func NewWithMaxOpenConns(storagePath string, maxOpenConns int) (*Cache, error) {
+	if maxOpenConns <= 0 {
+		maxOpenConns = DefaultMaxOpenConns
+	}
 	dir := filepath.Dir(storagePath)
 	if err := os.MkdirAll(dir, 0755); err != nil {
 		return nil, fmt.Errorf("创建缓存目录失败: %w", err)
@@ -65,7 +85,7 @@ func New(storagePath string) (*Cache, error) {
 	if err != nil {
 		return nil, fmt.Errorf("打开 SQLite 失败: %w", err)
 	}
-	db.SetMaxOpenConns(4) // WAL 支持多读单写；写事务本身由 SQLite 锁串行化
+	db.SetMaxOpenConns(maxOpenConns) // WAL 支持多读单写；写事务本身由 SQLite 锁串行化
 
 	// 先建表（首次运行时表不存在）
 	_, err = db.Exec(`
@@ -144,6 +164,13 @@ func New(storagePath string) (*Cache, error) {
 // Close 关闭数据库连接
 func (c *Cache) Close() error {
 	return c.db.Close()
+}
+
+// Count reports the number of stored cache rows, including rows awaiting expiry cleanup.
+func (c *Cache) Count(ctx context.Context) (int64, error) {
+	var count int64
+	err := c.db.QueryRowContext(ctx, `SELECT count(*) FROM search_cache`).Scan(&count)
+	return count, err
 }
 
 // Clear removes cached search results and returns the number of deleted rows.
@@ -318,7 +345,9 @@ func (c *Cache) Store(query, intent string, academic bool, results []core.Search
 	if affected, err := res.RowsAffected(); err != nil {
 		return err
 	} else if affected == 0 {
-		return nil // The request predates a successful Clear.
+		// 请求的代次视图早于一次成功的 Clear()，写入按设计作废；
+		// 用稳定哨兵把「被代次丢弃」与「写成功」区分开，调用方按竞态静默处理。
+		return ErrStaleGeneration
 	}
 
 	log.InfoT("log.cache.cache_stored_query_intent_academic_has", "query", query, "intent", intent, "academic", academic, "hasSummary", summary != "", "ttl", ttl)

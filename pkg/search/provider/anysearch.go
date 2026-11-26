@@ -4,6 +4,7 @@ import (
 	"context"
 	"errors"
 	"fmt"
+	"net/http"
 	"net/url"
 	"strings"
 	"time"
@@ -44,9 +45,9 @@ type anysearchResult struct {
 }
 
 type anysearchSearchResp struct {
-	Code    int    `json:"code"`
-	Message string `json:"message"`
-	Data    struct {
+	Code      int    `json:"code"`
+	RequestID string `json:"request_id"`
+	Data      struct {
 		Results []anysearchResult `json:"results"`
 	} `json:"data"`
 }
@@ -96,17 +97,22 @@ func (a *AnysearchSearchImpl) search(ctx context.Context, query string) ([]core.
 		MaxResults: a.numResults,
 	}
 	var resp anysearchSearchResp
-	call := client.DefaultClient.R().
-		SetContext(ctx).
+	call := client.Request(ctx).
 		SetHeader("Content-Type", "application/json").
 		SetBody(req).
 		SetResult(&resp)
 
-	// 认证头按 KeyPool 有无分流：有 Key 走轮转并包装 KeyError（精确冷却）；
+	// 认证头按 KeyPool 有无分流：有 Key 走轮转并包装 KeyError（按类处置）；
 	// 匿名档省略 Authorization 头（带空 Bearer 会被上游拒绝），限流钳制前置
 	var key string
+	finish := func(bool) {}
 	if a.keys != nil {
-		key = a.keys.Next()
+		requestCtx, selectedKey, release, err := a.keys.searchKey(ctx, a.name, query)
+		if err != nil {
+			return nil, err
+		}
+		key, finish = selectedKey, release
+		call.SetContext(requestCtx)
 		call = call.SetHeader("Authorization", fmt.Sprintf("Bearer %s", key))
 	} else if !a.anonLimiter.Allow() {
 		perSec, perMin := a.anonLimiter.Limits()
@@ -114,23 +120,34 @@ func (a *AnysearchSearchImpl) search(ctx context.Context, query string) ([]core.
 	}
 
 	res, err := call.Post(a.endpoint)
+	finish(res != nil && res.RawResponse != nil)
 	if err != nil {
 		if a.keys == nil {
 			return nil, fmt.Errorf("%s: %w", i18n.T("provider.anysearch.call_failed"), err)
 		}
-		return nil, &KeyError{Key: key, Err: fmt.Errorf("%s: %w", i18n.T("provider.anysearch.call_failed"), err)}
+		// 传输层失败与 key 无关（超时/DNS/连接重置），不冷却 key
+		return nil, NewKeyError(KeyErrorTransport, key, fmt.Errorf("%s: %w", i18n.T("provider.anysearch.call_failed"), err))
 	}
 	if res.StatusCode() != 200 {
+		if res.StatusCode() == http.StatusPaymentRequired {
+			// 402 body 可能带上游自动生成的凭据，只返回本地化提示，不转发 body。
+			if a.keys == nil {
+				return nil, errors.New(i18n.T("provider.anysearch.quota_exhausted_anon"))
+			}
+			return nil, NewKeyError(KeyErrorQuota, key, errors.New(i18n.T("provider.anysearch.quota_exhausted_key")))
+		}
 		if a.keys == nil {
 			return nil, errors.New(i18n.T("provider.anysearch.bad_status", "Status", res.StatusCode()))
 		}
-		return nil, &KeyError{Key: key, Err: errors.New(i18n.T("provider.anysearch.bad_status", "Status", res.StatusCode()))}
+		return nil, NewKeyError(keyErrorKindByStatus(res.StatusCode()), key, errors.New(i18n.T("provider.anysearch.bad_status", "Status", res.StatusCode())))
 	}
 	if resp.Code != 0 {
+		err := anysearchAPIError(resp)
 		if a.keys == nil {
-			return nil, errors.New(i18n.T("provider.anysearch.api_error", "Code", resp.Code, "Message", resp.Message))
+			return nil, err
 		}
-		return nil, &KeyError{Key: key, Err: errors.New(i18n.T("provider.anysearch.api_error", "Code", resp.Code, "Message", resp.Message))}
+		// envelope 业务错误：与 key 无关，不冷却
+		return nil, NewKeyError(KeyErrorContent, key, err)
 	}
 	if len(resp.Data.Results) == 0 {
 		return nil, errors.New(i18n.T("provider.anysearch.empty_results"))
@@ -153,6 +170,15 @@ func (a *AnysearchSearchImpl) search(ctx context.Context, query string) ([]core.
 		})
 	}
 	return ret, nil
+}
+
+// anysearchAPIError keeps the stable code and request ID; upstream message and
+// body are intentionally omitted because a 402 body may contain credentials.
+func anysearchAPIError(resp anysearchSearchResp) error {
+	if resp.RequestID != "" {
+		return errors.New(i18n.T("provider.anysearch.api_error_code_rid", "Code", resp.Code, "RequestID", resp.RequestID))
+	}
+	return errors.New(i18n.T("provider.anysearch.api_error_code", "Code", resp.Code))
 }
 
 // isBlockedHost 本地黑名单过滤：AnySearch API 不支持 exclude_domains 参数，
@@ -185,7 +211,7 @@ func (a *AnysearchSearchImpl) MergeContent(query string, results []core.SearchRe
 	buf.Grow(1024 * len(results))
 	buf.WriteString(core.MDSearchHeader(query, len(results)))
 	for i, val := range results {
-		if core.ShowMeta {
+		if core.ShowMetaEnabled() {
 			buf.WriteString(core.FormatMDScore(i+1, val.Title, val.Url, val.Engine, core.FormatScore(val.Score), core.FormatDateSource(val.PublishDate, val.DateSource), val.Content))
 		} else {
 			buf.WriteString(core.FormatMD(i+1, val.Title, val.Url, val.Content))

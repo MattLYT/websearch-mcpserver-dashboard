@@ -37,6 +37,11 @@ func SetServerVersion(v string) {
 	versionOnce.Do(func() { serverVersion = v })
 }
 
+// ProcessInfo returns the binary version and elapsed time since process initialization.
+func ProcessInfo() (version string, uptime time.Duration) {
+	return serverVersion, time.Since(processStarted)
+}
+
 // registerResources 注册只读观测 Resource（须在 NewMCPServer 中调用）。
 func registerResources(server *mcp.Server, conf config.Config) {
 	server.AddResource(&mcp.Resource{
@@ -110,6 +115,8 @@ func renderCapabilities(conf config.Config) string {
 	fmt.Fprintf(&b, "- bing: %v\n", conf.Bing.Enabled)
 	b.WriteString(i18n.T("mcp.cap.engine.baidu_web", "Enabled", conf.Baidu.WebEnabled))
 	b.WriteString(i18n.T("mcp.cap.engine.so360", "Enabled", conf.So360.Enabled))
+	b.WriteString(i18n.T("mcp.cap.engine.sogou", "Enabled", conf.Sogou.Enabled))
+	b.WriteString(i18n.T("mcp.cap.engine.mojeek", "Enabled", conf.Mojeek.Enabled))
 	b.WriteString(i18n.T("mcp.cap.engine.wikipedia", "Enabled", conf.Wikipedia.Enabled))
 	b.WriteString(i18n.T("mcp.cap.engine.googlenews", "Enabled", conf.GoogleNews.Enabled))
 	b.WriteString(i18n.T("mcp.cap.engine.google", "Enabled", conf.Google.Enabled))
@@ -153,9 +160,10 @@ type healthPayload struct {
 // renderHealth 渲染 health 资源 JSON：引擎冷却/熔断状态 + 进程运行时长。
 // 冷却快照来自 antirobot 注册表（跨进程落盘共享的活跃条目）。
 func renderHealth() string {
+	version, uptime := ProcessInfo()
 	payload := healthPayload{
-		Version:         serverVersion,
-		UptimeSeconds:   int64(time.Since(processStarted).Seconds()),
+		Version:         version,
+		UptimeSeconds:   int64(uptime.Seconds()),
 		EngineCooldowns: []cooldownView{},
 		CooldownPersist: antirobot.HealthPersistEnabled(),
 	}

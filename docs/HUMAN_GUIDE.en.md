@@ -27,7 +27,7 @@ The detailed docs are split by topic; this manual is their reading router:
 | Understand search modes, engines, scoring, tool parameters | [search.en.md](search.en.md) |
 | Understand the architecture, fallback chain, proxy detection, Go module embedding | [architecture.en.md](architecture.en.md) |
 | Learn why this project exists and its design principles | [design.en.md](design.en.md) |
-| Call the HTTP API directly (MCP / SearXNG / Admin) | [api.en.md](api.en.md) |
+| Call the HTTP API directly (MCP / Admin) | [api.en.md](api.en.md) |
 | Enable the local dashboard | [dashboard.en.md](dashboard.en.md) |
 | Contribute code, understand the codebase | [developers.en.md](developers.en.md) |
 
@@ -78,7 +78,7 @@ Once registered, your LLM client gets 4 MCP tools covering one connected workflo
 ```bash
 curl http://127.0.0.1:8338/__admin/api/providers   # per-source state machine and failure breakdown
 curl http://127.0.0.1:8338/__admin/api/metrics     # Prometheus text metrics (inside the dashboard access boundary)
-curl http://127.0.0.1:8338/metrics                 # same data at the standard scrape endpoint (no admin password; requires dashboard.enabled)
+curl http://127.0.0.1:8338/metrics                 # standard scrape endpoint (no admin password; business counters come from in-process aggregation)
 ```
 
 **Then adjust** — each common want maps to one setting:
@@ -92,6 +92,8 @@ curl http://127.0.0.1:8338/metrics                 # same data at the standard s
 | Fresher content | tool parameter `time_range` (default last 3 months, `0` = unlimited) |
 | Content instead of URLs | tool parameter `fetch_top_n: 1-5` (server default `smartsearch.fetch_top_n`) |
 | Noisy academic results | `academic.threshold` (default 0.02, higher = stricter) |
+
+To tune with evidence instead of intuition: `bench/tuning` runs an offline sweep over the MIT-licensed replay corpus from the open-source `dsh-web-search` benchmark (`go run ./bench/tuning/cmd/searchbench`) and reports P@8 / R@8 / MRR@8, paired-bootstrap 95% confidence intervals and per-query wins/losses for each knob. The defaults are the most stable configuration on the 20 public queries; prefer adjusting only `mmr.lambda` and `relevance_threshold`. See [search-quality.en.md](search-quality.en.md) for the results, limitations and the design for tuning on your own history.
 
 All parameters and defaults: [configuration.en.md](configuration.en.md); scoring pipeline internals: [search.en.md](search.en.md#relevance-scoring).
 
@@ -107,7 +109,7 @@ All parameters and defaults: [configuration.en.md](configuration.en.md); scoring
 | No results or frequent rate limiting | Config: `rate_limit` or upstream limits | Defaults 3/s, 60/min; DDG / arXiv have built-in clamps — do not loosen; 429s trigger automatic cooldown |
 | Port already in use | Environment | `./websearch-mcpserver status` to check if already running; `kill` then restart |
 | Stale results | Cache: SQLite cache expires after 6h | Delete the `cache.storage_path` file and restart if urgent |
-| Docker container exits immediately / dashboard settings 403 | Deployment | Make sure `config.yaml` is mounted; over bridge networking the dashboard is read-only (writes require a loopback origin) |
+| Docker container exits immediately / dashboard settings 403 | Deployment | Make sure `config.yaml` is mounted; verify the connection source against `write_allowed_networks` and check the admin password |
 | Process still alive after `stop` | Normal: graceful exit waits up to 10s | Use `kill` if it persists |
 
 **General principle**: check the dashboard "Search Sources" page or `curl /__admin/api/providers` first to identify which source and failure class (rate limit / captcha / timeout / parse), then match the table above — separate environment problems (blocking / ports / corrupted transfers) from usage errors (config / parameters), consult the table before reinstalling anything.
@@ -117,6 +119,6 @@ All parameters and defaults: [configuration.en.md](configuration.en.md); scoring
 - **Listens on `127.0.0.1` only by default**; when binding a public interface (`host: 0.0.0.0`) set `auth_token` to protect business endpoints.
 - **Search, scoring, and caching all happen locally**: queries go only to the search engines themselves, never through any third-party aggregation service.
 - **Keys are never echoed**: dashboard pages and APIs never return raw key values; telemetry stores only sanitized metadata (query hash / topic / keywords), full queries and URLs never hit the database.
-- **Writes are gated by a password**: dashboard writes (settings / restart / cache clear) require localhost + the admin password (configurable only in `dashboard.yaml`, which the WebUI itself cannot read or modify).
+- **Runtime and administrative operations have separate access rules.** The source defaults to loopback, and `write_allowed_networks` can allow explicit peers. Listed operations such as cache clear, routing cooldown release, official quota refresh, and manual diagnostics are password-free. Cross-site browser requests are rejected, and diagnostics that may consume quota require confirmation. Settings, keys, restarts, backup restores, and quota resets or adjustments still require admin credentials.
 
 All dashboard settings and boundaries: [dashboard.en.md](dashboard.en.md).

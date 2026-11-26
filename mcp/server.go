@@ -12,6 +12,7 @@ import (
 	"websearch/pkg/config"
 	"websearch/pkg/i18n"
 	"websearch/pkg/log"
+	"websearch/pkg/memguard"
 
 	"github.com/modelcontextprotocol/go-sdk/mcp"
 )
@@ -24,6 +25,10 @@ func NewMCPServer(conf config.Config, opts *mcp.ServerOptions) *mcp.Server {
 	if opts.KeepAlive == 0 {
 		opts.KeepAlive = 30 * time.Second
 	}
+	// 工具选择纪律随 initialize 下发，客户端会并入系统提示；调用方显式设置时尊重其值。
+	if opts.Instructions == "" {
+		opts.Instructions = i18n.T("mcp.server.instructions")
+	}
 
 	server := mcp.NewServer(&mcp.Implementation{
 		Name:    "websearch server",
@@ -32,6 +37,9 @@ func NewMCPServer(conf config.Config, opts *mcp.ServerOptions) *mcp.Server {
 
 	server.AddReceivingMiddleware(createLoggingMiddleware())
 	server.AddReceivingMiddleware(ClientAttributionMiddleware)
+	ingressGate, outboundGate := publishAdmissionGates(conf)
+	mem := memguard.Start(memguard.Config{Mode: conf.Memory.Mode, LimitMB: conf.Memory.LimitMB})
+	server.AddReceivingMiddleware(admissionMiddleware(ingressGate, outboundGate, mem))
 	registerTools(server, conf)
 	// 只读观测 Resource（capabilities/health）：mcp_resources: false 时整体关闭
 	if conf.ResourcesEnabled() {
@@ -62,6 +70,7 @@ func registerTools(server *mcp.Server, conf config.Config) {
 			searchDesc += i18n.T("mcp.tool.smartsearch.intent")
 		}
 		searchDesc += i18n.T("mcp.tool.smartsearch.fetch")
+		searchDesc += i18n.T("mcp.tool.smartsearch.params")
 		if fallbackSearch != nil {
 			searchDesc += i18n.T("mcp.tool.smartsearch.fallback")
 		}
@@ -113,24 +122,6 @@ func registerTools(server *mcp.Server, conf config.Config) {
 	log.InfoT("log.mcp.available_tool_cleanfetch")
 	setState("cleanfetch", "registered")
 
-	// ── 注册 file_search 工具（接入时探测通过才暴露，见 ensureEverything） ──
-	if ensureEverything() {
-		fileDesc := i18n.T("mcp.tool.file_search.desc")
-		if len(everythingRoots) > 0 {
-			fileDesc += i18n.T("mcp.tool.file_search.roots", "RootCount", len(everythingRoots))
-		}
-		fileDesc += i18n.T("mcp.tool.file_search.time")
-		fileDesc += i18n.T("mcp.tool.file_search.paging")
-		addTool(server, &mcp.Tool{
-			Name:        "file_search",
-			Description: fileDesc,
-		}, FileSearch)
-		log.InfoT("log.mcp.available_tool_file_search")
-		setState("file_search", "registered")
-	} else {
-		setState("file_search", "unavailable")
-	}
-
 	// ── 注册 pdf_parser 工具（默认关闭） ──
 	if conf.PDFParser.Enabled && webfetchInst != nil {
 		pdfDesc := i18n.T("mcp.tool.pdf_parser.desc")
@@ -165,14 +156,17 @@ func registerTools(server *mcp.Server, conf config.Config) {
 		}, SearchHistoryHandler)
 		log.InfoT("log.mcp.available_tool_search_history")
 		setState("search_history", "registered")
+	} else if conf.SearchHistoryEnabled() {
+		setState("search_history", "unavailable")
 	}
 
 	publishTools(states)
+	registerEverything(server)
 }
 
 func RegisterRouter(mux *http.ServeMux, conf config.Config) {
 	// MCP Server 惰性创建：NewMCPServer 内的工具注册包含 Everything 探测
-	// （ensureEverything），推迟到首个客户端请求时执行，避免 websearch 与
+	// （registerEverything），推迟到首个客户端请求时执行，避免 websearch 与
 	// Everything 双自启动的时序竞争导致 file_search 在进程周期内缺失。
 	var (
 		once      sync.Once

@@ -27,7 +27,7 @@
 
 | Mode | Description | Key Required |
 |------|-------------|--------------|
-| `engine` | Baidu web search + Bing + so360 (if enabled) concurrently (DuckDuckGo / Wikipedia / Google News join when a proxy is available, Google when enabled, GitHub when `github.enabled`) | **None** |
+| `engine` | Baidu web search + Bing + so360 / Sogou / Mojeek (if enabled) concurrently (DuckDuckGo / Wikipedia / Google News join when a proxy is available, Google when enabled, GitHub when `github.enabled`) | **None** |
 | `baidu` | Baidu Qianfan search (`enable_ai_search` controls endpoint), falls back to Baidu web search; uses Baidu web search directly when no SK | `BAIDU_SK` (optional) |
 | `apipool` | API key pool rotation: one provider per request, auto-switch on failure; supports `round-robin` / `priority` / `weighted` strategies; web-engine fallback | All optional |
 | `tavily` | Tavily Search API ([get key](https://app.tavily.com/home)) | `TAVILY_SK` |
@@ -35,7 +35,7 @@
 | `anysearch` | AnySearch API ([get key](https://www.anysearch.com/console/api-keys)); anonymous tier (no auth header, IP-rate-limited) when keyless | `ANYSEARCH_API_KEY` (optional) |
 | `doubao` | Doubao Search Global / Custom ([get key](https://console.volcengine.com/search-infinity/api-key)) | `DOUBAO_SEARCH_API_KEY` |
 | `yuanbao` | Tencent Yuanbao Search (API KEY mode; [docs](https://cloud.tencent.com/document/product/1806/130615)) | `TENCENTCLOUD_WSA_APIKEY` |
-| `hybrid` | Full mix (Anysearch + Baidu AI + Baidu web + so360 + Wikipedia + Google News + GitHub if enabled + Tavily + Exa + Doubao if keyed + Yuanbao if keyed + TinyFish if keyed + Keenable if keyed or explicitly enabled + Bing + DuckDuckGo + Google) | All optional |
+| `hybrid` | Full mix (Anysearch + Baidu AI + Baidu web + so360 + Sogou + Mojeek + Wikipedia + Google News + GitHub if enabled + Tavily + Exa + Doubao if keyed + Yuanbao if keyed + TinyFish if keyed + Keenable if keyed or explicitly enabled + Bing + DuckDuckGo + Google) | All optional |
 | `mcphub` | Keyless hosted-MCP cascade: parallel → anysearch → exa → firecrawl, cool down and switch on failure; optional per-server key | **None** (optional key) |
 
 > All modes auto-fallback on primary engine failure. Auto-degrades to `engine` mode when keys are missing. `baidu`/`tavily`/`exa`/`anysearch`/`doubao`/`yuanbao` all support `sk_list` multi-key rotation (duplicate keys within one provider are deduplicated automatically); `sk_list` falls back to `api_key` as a single-element list when empty.
@@ -46,7 +46,7 @@
 
 | Mode | Engines |
 |------|---------|
-| `engine` | Baidu web + Bing + so360 (if enabled) + Google (if enabled) + DuckDuckGo / Wikipedia / Google News (if proxy available) + GitHub (if enabled), concurrent |
+| `engine` | Baidu web + Bing + so360 (if enabled) + Sogou (if enabled) + Mojeek (if enabled) + Google (if enabled) + DuckDuckGo / Wikipedia / Google News (if proxy available) + GitHub (if enabled), concurrent |
 | `baidu` | Baidu Qianfan (`enable_ai_search` controls endpoint) → falls back to Baidu web search |
 | `tavily` | Tavily; falls back to Bing when no key |
 | `exa` | Exa; falls back to Bing when no key |
@@ -54,7 +54,7 @@
 | `doubao` | Doubao Search Global/Custom (`doubao.version`); falls back to Bing when no key |
 | `yuanbao` | Tencent Yuanbao Search (API KEY mode); once the local monthly cap is hit the source is treated as unavailable and falls back to Bing |
 | `apipool` | Rotates anysearch / baidu / tavily / exa in configured order (`doubao` / `yuanbao` / `tinyfish` / `keenable` must be listed in `apipool.engines`), Baidu web search always last |
-| `hybrid` | Anysearch + Baidu AI + Baidu web + so360 + Wikipedia + Google News + GitHub (if enabled) + Tavily + Exa + Doubao (if keyed) + Yuanbao (if keyed) + TinyFish (if keyed) + Keenable (if keyed or explicitly enabled) + Bing + Google + DuckDuckGo, concurrent |
+| `hybrid` | Anysearch + Baidu AI + Baidu web + so360 + Sogou + Mojeek + Wikipedia + Google News + GitHub (if enabled) + Tavily + Exa + Doubao (if keyed) + Yuanbao (if keyed) + TinyFish (if keyed) + Keenable (if keyed or explicitly enabled) + Bing + Google + DuckDuckGo, concurrent |
 | `mcphub` | Cascades hosted MCP servers in `mcp_hub.servers` order (default parallel → anysearch → exa → firecrawl), one per request; cools down and switches on failure, falls back to Bing when all fail |
 
 ---
@@ -76,6 +76,8 @@
 | `yuanbao` | Tencent Yuanbao Search API KEY mode (local blacklist; returns a 0-1 relevance score) | ✅ | No |
 | `baidu_api` | Baidu Qianfan search (`enable_ai_search` controls endpoint) | ❌ | No |
 | `so360` | 360 Search (HTML, second Chinese index; disabled by default, enable via `so360.enabled`) | ❌ | No |
+| `sogou` | Sogou Search (HTML, third Chinese index; disabled by default, enable via `sogou.enabled`; antispider blocks surface as that engine's failure) | ❌ | No |
+| `mojeek` | Mojeek (HTML, independent English index; disabled by default, enable via `mojeek.enabled`; altcha PoW challenges are solved in-process) | ❌ | No |
 | `wikipedia` | Wikipedia MediaWiki API (reference source; disabled by default, enable via `wikipedia.enabled`, `lang` picks the edition) | ❌ | Yes (auto-detected) |
 | `google_news` | Google News RSS (redirect links resolved to publisher URLs, structured publish dates; disabled by default, enable via `google_news.enabled`, `edition` picks the locale) | ❌ | Yes (auto-detected) |
 | `github` | GitHub REST API repository search (zero-key anonymous tier 10 searches/min; PAT raises it to 30/min; structured creation dates with ★/language metadata; disabled by default, enable via `github.enabled`, PAT via `github.api_key`/`token_list`; on API failure or zero results it automatically falls back to Bing with `site:github.com`) | No (PAT optional) | No |
@@ -108,10 +110,12 @@ Multi-engine results go through the following pipeline (fully heuristic, no AI m
 2. **Lexical alignment** — word-level matching between query and result title/content
 3. **Rare-term / phrase contiguity** — rare terms and contiguous phrase hits weighted higher
 4. **Domain-quality penalty** — down-weights brand / e-commerce / dictionary mismatches
-5. **Consensus / authority / recency boosts** — multi-engine consensus, authority sites, recency
+5. **Consensus / authority / recency boosts** — multi-engine consensus, authority sites (data/statistics intents additionally favor official primary sources; disable with `smartsearch.primary_source_boost: false`), recency
 6. **Global low-score threshold** — results with `final_score < relevance_threshold` (default 0.05) are dropped, keeping only Top-1 (and at least 2 results)
 
-Config: `smartsearch.enhance` (default true), `smartsearch.relevance_threshold` (default 0.05).
+Config: `smartsearch.enhance` (default true), `smartsearch.primary_source_boost` (default true), `smartsearch.relevance_threshold` (default 0.05).
+
+**Benchmark and tuning**: `bench/tuning` is inspired by the public benchmark in the open-source [`dsh-web-search`](https://github.com/fangchenghao/dsh-web-search) project. It replays that project's MIT-licensed corpus (20 bilingual queries with real engine snapshots) through this scoring pipeline, sweeps RRF K, boost scales, threshold, MMR and engine weights, and reports P@8 / R@8 / MRR@8 with paired-bootstrap 95% CIs and per-query wins/losses. The defaults are the most stable configuration; the only significant effect is that disabling the authority boost clearly hurts. Full results, limitations and the design for tuning on your own history are in [search-quality.en.md](search-quality.en.md).
 
 ### MMR Diversity Re-ranking
 
@@ -122,7 +126,7 @@ smartsearch:
   mmr:
     enabled: true      # Master switch (default true)
     lambda: 0.7        # Relevance weight [0,1]; higher = more relevance, lower = more diversity (default 0.7)
-    target_count: 0    # Target count after MMR; 0 = no extra truncation (max_size applies)
+    target_count: 0    # Target count after MMR; 0 = follow max_size (capped at max_size by default; no extra truncation when max_size is unlimited)
 ```
 
 ### Academic Search Scoring
@@ -152,7 +156,7 @@ Response behaviors introduced in phases 1-3, shared by `smartsearch` and `academ
 
 **Result date provenance**: each result date carries a `date_source` state — `structured` (from the engine API) / `snippet` (parsed from snippet text, weak) / `undated`; academic results use the same scheme. Response headers carry `retrieved_at` (search time; on cache hits the original search time) and `cache_age_seconds`, plus a fixed `usage_note`: snippet dates only locate sources — verify dates, amounts and versions on the page itself before citing.
 
-**Oversize response dump**: when the rendered result exceeds `smartsearch.inline_max_chars` (default 32768, negative = disabled), the full text is written to `fetchdata/search-*.md` (stale files lazily cleaned after 7 days). The response retains provenance, counts, every candidate's title/URL/source/excerpt (up to 160 characters), file path and `result_ref`. Read the complete body through `cleanfetch`; failures remain in the initial response. Live and ordinary cache-hit paths share this flow, with fresh references on cache hits. Saved enriched results are identified by structured state and are not persisted; file-path wording in ordinary content does not affect caching. Web keys use `web:v3:`: older web entries are not reused and expire under their existing TTL, so the first request may be a cold-cache lookup. Academic caching is unchanged.
+**Oversize response dump**: when the rendered result exceeds `smartsearch.inline_max_chars` (default 32768, negative = disabled), the full text is written to `fetchdata/search-*.md` (zero loss; stale files lazily cleaned after 7 days). The inline response keeps bodies by rank: leading results keep their full text, tail entries keep title/URL/source/excerpt and carry a "body omitted" marker. The response also retains provenance, counts, the file path and a `result_ref`; read the complete body through `cleanfetch`; failures remain in the initial response. If the fixed skeleton alone exceeds the limit (for example, results carry no bodies), it falls back to the whole-response preview. Live and ordinary cache-hit paths share this flow, with fresh references on cache hits. Saved enriched results are identified by structured state and are not persisted; file-path wording in ordinary content does not affect caching. Web keys use `web:v3:`: older web entries are not reused and expire under their existing TTL, so the first request may be a cold-cache lookup. Academic caching is unchanged.
 
 **Freshness-aware cache TTL**: smartsearch `time_range` ≤1 month → 24h, otherwise the default 6h; academic `time_range` buckets day → 1h / week → 6h (default) / month → 24h. Time-sensitive queries no longer hit stale cache.
 
@@ -164,7 +168,7 @@ Response behaviors introduced in phases 1-3, shared by `smartsearch` and `academ
 
 **Off-topic calibration replay**: guard decisions in `shadow` mode are recorded as `guard` telemetry events (mode, reference echo ratio, and each engine bucket's echo ratio/count — no URLs or page text). `go run ./tools/guardreplay -db <dashboard.db>` replays them against candidate thresholds such as 0.15/0.25/0.35/0.5 and reports which buckets enforce would drop, how many queries are affected, and samples; `-json` emits machine-readable output.
 
-**Prometheus observability**: `GET /metrics` exposes today's tool/provider request, success/failure, cache-hit counts and latency buckets in standard text format (read-only, privacy-preserving, sourced from the telemetry store; requires `dashboard.enabled: true`). See [docs/api.en.md](api.en.md#observability-endpoint).
+**Prometheus observability**: `GET /metrics` exposes in-process metrics (in-flight requests, uptime, goroutines, heap allocation) plus tool/provider request, success/failure, cache-hit counts and latency buckets aggregated by in-process counters in standard text format (read-only, privacy-preserving, no SQLite read-back on scrape). See [docs/api.en.md](api.en.md#observability-endpoint).
 
 ---
 
@@ -186,7 +190,7 @@ smartsearch:
   mmr:                       # MMR diversity re-ranking (breaks up same-topic similar results)
     enabled: true            # Master switch (default true)
     lambda: 0.7              # Relevance weight [0,1]; higher = more relevance, lower = more diversity (default 0.7)
-    target_count: 0          # Target count after MMR; 0 = no extra truncation (max_size applies)
+    target_count: 0          # Target count after MMR; 0 = follow max_size (capped at max_size by default; no extra truncation when max_size is unlimited)
   engines:
     tavily_api:        # Tavily API (returns score, supports min_score)
       min_score: 0.5   # Minimum relevance score threshold, 0 = no filter
@@ -257,16 +261,18 @@ apipool:
 
 `mode: mcphub` needs no API key: it calls hosted MCP servers in `mcp_hub.servers` order, one per request. A failed server cools down (60s by default) and the hub cascades to the next. After the whole rotation pool fails, the hub degrades through `fallback_engines` and finally the existing `smartsearch` Bing fallback (`bing.enabled=true`). This is routing/failover, not result merging across providers.
 
-| Server | MCP endpoint | Keyless | Proxy by default | Search / fetch tool | Optional key |
-|--------|--------------|---------|------------------|---------------------|--------------|
-| `parallel` | `https://search.parallel.ai/mcp` | ✅ | ❌ (direct works) | `web_search` / `web_fetch` | https://platform.parallel.ai/ |
-| `anysearch` | `https://api.anysearch.com/mcp` | ✅ (IP-rate-limited) | ❌ (China-friendly direct) | `search` / `extract` | https://www.anysearch.com/console/api-keys |
-| `exa` | `https://mcp.exa.ai/mcp` | ✅ (low anonymous limit) | ✅ | `web_search_exa` / `web_fetch_exa` | https://dashboard.exa.ai/api-keys |
-| `firecrawl` | `https://mcp.firecrawl.dev/v2/mcp` | ✅ (per-IP daily cap) | ✅ | `firecrawl_search` / `firecrawl_scrape` | https://www.firecrawl.dev/app/api-keys |
+Outbound calls forward the inbound MCP request's `User-Agent` (the agent host's real UA); stdio, background work, or an invalid UA falls back to the built-in desktop UA.
 
-- **Adaptive proxy scaling**: `exa` and `firecrawl` default to `requires_proxy: true` and are skipped when no proxy is detected; they stay in the rotation table and resume automatically once a proxy becomes available (no restart). `parallel` and `anysearch` connect directly. Override per server with `requires_proxy: true/false`. `proxy.enabled: false` disables auto-detection, which effectively skips all proxy-required upstreams.
+| Server | MCP endpoint | Keyless | Proxy | Search / fetch tool | Optional key |
+|--------|--------------|---------|------------------|---------------------|--------------|
+| `parallel` | `https://search.parallel.ai/mcp` | ✅ | ❌ (direct) | `web_search` / `web_fetch` | https://platform.parallel.ai/ |
+| `anysearch` | `https://api.anysearch.com/mcp` | ✅ (IP-rate-limited) | ❌ (direct, China-friendly) | `search` / `extract` | https://www.anysearch.com/console/api-keys |
+| `exa` | `https://mcp.exa.ai/mcp` | ✅ (low anonymous limit) | proxied when available | `web_search_exa` / `web_fetch_exa` | https://dashboard.exa.ai/api-keys |
+| `firecrawl` | `https://mcp.firecrawl.dev/v2/mcp` | ✅ (per-IP daily cap) | proxied when available | `firecrawl_search` / `firecrawl_scrape` | https://www.firecrawl.dev/app/api-keys |
+
+- **The proxy is a reachability optimization, not an admission requirement**: `exa` and `firecrawl` use the proxy when one is detected and connect directly otherwise, so a missing proxy no longer drops them from the rotation. Override per server with `requires_proxy` (`true` = hard requirement, skipped without a proxy; `false` = always direct); `parallel` and `anysearch` always connect directly. A proxy that appears or disappears at runtime takes effect on the next request, with no restart.
 - **Keys are optional**: leave `api_key`/`sk_list` empty for the anonymous keyless tier; when configured, the hub sends the provider-specific auth header and rotates multiple keys. An auth failure (401/403/unauthorized/forbidden/invalid api key) marks only that key invalid for 30 minutes and tries the next; the server cools down and cascades only after the key pool is exhausted. Connection/timeout errors cool down that server and cascade, leaving the remaining keys available. Keys stay in local config and never appear in logs or responses.
-- **Mainland China direct-connect check (2026-10-20, Anhui Unicom)**: all four endpoints were reachable without a proxy; AnySearch returned the most consistent Chinese-language results, Parallel had the lowest latency, Exa hit its anonymous limit after roughly 7 rapid calls (recovered in ~60s), and Firecrawl's keyless allowance is per egress IP. The proxy flags reflect China-friendliness by default and can be overridden for your own egress.
+- **Mainland China direct-connect check (2026-10-20, Anhui Unicom)**: all four endpoints were reachable without a proxy; AnySearch returned the most consistent Chinese-language results, Parallel had the lowest latency, Exa hit its anonymous limit after roughly 7 rapid calls (recovered in ~60s), and Firecrawl's keyless allowance is per egress IP. The proxy flags reflect China-friendliness by default (`exa`/`firecrawl` use a proxy when available and connect directly otherwise) and can be overridden per server for your own egress.
 - **Strategy**: `priority` (default, stability first) always starts from the first healthy server; `round-robin` rotates the starting server across requests.
 - **Local-engine load rotation**: `rotation_engines` appends local engines (`so360`, `bing`, `baidu_web`, …) to the main rotation pool after the MCP servers. For example `[so360]` sends roughly 1/5 of requests to so360, reducing MCP anonymous-limit pressure; reduce the `servers` list (e.g. parallel + so360) to give engines a larger share.
 - **Degradation chain**: after the whole rotation pool (MCP → `rotation_engines`) fails, the hub tries `fallback_engines` in order; default `[bing, so360]` (unavailable engines are skipped — so360 is off by default, so a default install usually degrades through Bing only), explicit `[]` disables local degradation. If those fail too, the existing `smartsearch` fallback still switches to Bing, matching the other modes.
@@ -299,8 +305,8 @@ mcp_hub:
 | Value | Behavior |
 |-------|----------|
 | `off` (default) | Keep the existing cleanfetch path: webfetch → Jina Reader |
-| `fallback` | Run webfetch → Jina first; only if both fail, try the MCP cascade |
-| `prefer` | Try the MCP cascade first; on failure degrade to webfetch → Jina |
+| `fallback` | Run webfetch → Jina first; only if both fail, try the remote chain (hosted MCP → provider fetch APIs) |
+| `prefer` | Try the remote chain first (hosted MCP → provider fetch APIs); on failure degrade to webfetch → Jina |
 
 Degradation and safety:
 
@@ -308,6 +314,8 @@ Degradation and safety:
 - **PDF stays local**: URLs ending in `.pdf` always use the local PDF/MinerU pipeline, preserving page ranges and OCR.
 - **Preflight still runs**: `validateURLSecurity` (private IP/DNS rebinding) and `headCheck` (size cap) execute before any MCP fetch.
 - **Output cap**: at most `mcp_hub.max_fetch_chars` characters per page; truncation reports the original length.
+- **Remote chain order**: hosted MCP (server-side rendering, so it gets the body of JS pages) → provider fetch APIs (TinyFish/Keenable, plain HTTP fetching) → local webfetch/Jina; the first success returns. Hosted MCP comes first because provider fetch APIs only return the app shell for client-rendered pages (TinyFish returns a 56-character shell for a plain SPA in our test), so putting them first would shut the renderers out.
+- **Overlap with apipool providers**: the hosted MCP `exa` / `anysearch` and the same-named apipool / hybrid providers point at different entrances of the same upstream (the former usually the anonymous per-egress-IP tier, the latter your configured key). Allowances are accounted separately but share the egress IP, so preferring hosted MCP consumes the anonymous tier first.
 - **Separate cooldowns**: search and fetch track failures independently, so a site-level fetch error does not cool down search. When `mode=mcphub` and `fetch_mode` is not off, cleanfetch reuses the search hub, sharing its key pool and cooldown tables.
 - **Requires `cleanfetch.enabled=true`**; `fetch_mode` only affects URL fetching, not `result_ref` reads.
 
@@ -321,10 +329,20 @@ Degradation and safety:
 
 | Parameter | Type | Required | Description |
 |-----------|------|----------|-------------|
-| `query` | string | ✅ | Search keyword |
+| `query` | string | ❌ | Search keyword; provide exactly one of `query` or `queries` |
+| `queries` | string[] | ❌ | Batch queries (up to 5), mutually exclusive with `query`; each runs independently and results are returned in per-query sections, so one failure does not hide the others |
 | `intent` | string | ❌ | Search intent (only effective when LLM is enabled; auto-removed to save context when disabled) |
 | `time_range` | int | ❌ | Search time range in months, default 3. `1`=last month, `6`=last 6 months, `12`=last year, `0`=unlimited. Doubao Custom maps this to `OneDay`/`OneWeek`/`OneMonth`/`OneYear`; Yuanbao maps it to `dN`/`mN`/`yN`; Doubao Global has no time-filter API and ignores it |
+| `depth` | string | ❌ | Depth preset: `fast` (no body fetch) / `balanced` (default, follows `fetch_top_n`) / `deep` (fetches the top 3 bodies and enables a 24,000-character budget by default); explicit `fetch_top_n` / `max_chars` win. Shapes web result bodies only |
+| `sources` | string[] | ❌ | Source types: `web` (default) / `academic`; both may be requested, and `academic` requires `academic.enabled=true` |
+| `max_chars` | int | ❌ | Total web-body character budget for this call, shared across web results; omit or `0` for no extra trimming. When exceeded, the budget is allocated in result order: leading results keep their bodies first, each entry retains at least 200 characters (a tiny budget starts from the first entry), and the tail is truncated with a hint to read the full text via `cleanfetch`. Affects web sources only |
 | `fetch_top_n` | int | ❌ | Body-fetch mode: when omitted, behaves as before — only engine/provider-provided content is returned (server config `smartsearch.fetch_top_n` can change the default, default `0` = no fetch); `0` means title+snippet+URL only; `1-5` obtains page-original text for the top N results — API engines that support full-text params (Tavily/Exa/Doubao) use the fast path directly, web engines fetch internally (no `cleanfetch.enabled` needed, webfetch lazily initializes); results already carrying sufficient body text are skipped; anti-bot blocks (JS challenge/WAF) are explicitly annotated on the result |
+| `include_domains` | string[] | ❌ | Keep only web results from these domains (subdomains included), up to 20 entries; `example.com`, `www.example.com`, `*.example.com` and full URLs are normalized to a host. Omit to leave the whitelist unset; exclusions win when both lists match. Filtering runs before body fetching and result truncation |
+| `exclude_domains` | string[] | ❌ | Drop web results from these domains (subdomains included), up to 20 entries; same input forms as `include_domains`. Takes precedence over the whitelist, and dropped results are not fetched by `fetch_top_n`. Applies to web sources only |
+
+`depth`, `max_chars` and `fetch_top_n` shape the web section's bodies only. An academic-only request (`sources: ["academic"]`) that passes any of them explicitly returns an error instead of silently ignoring the parameter; in a mixed request the academic section follows its own defaults. `include_domains` / `exclude_domains` likewise apply to web sources only and are rejected on an academic-only request.
+
+**Domain filter semantics**: matching is a host suffix check on each result URL — `example.com` covers all of its subdomains, and the `www.` prefix and letter case are ignored; `exclude_domains` wins over the whitelist. Filtering runs after engine results are merged and before per-engine `max_size` truncation and `fetch_top_n` fetching: the hybrid orchestrator filters by request context before per-engine maxsize, so a whitelisted result with a lower rank is not truncated away first, and excluded URLs do not consume fetch budget. The cache key contains both normalized lists, so distinct filter conditions never share entries; list order does not affect the key or matching.
 
 Results include engine source and relevance score by default (for engines that support scores like Tavily / Doubao Custom). Disable via `smartsearch.show_meta: false`.
 
@@ -386,6 +404,8 @@ URL fetching requires `cleanfetch.enabled: true`; saved-body reads do not. Based
 
 **Site-specific handling**: `github.com` pages are JS-rendered and yield no body via regular fetching; matching URLs are routed to the GitHub REST API first (no HEAD pre-check) — repo roots return metadata (description/★/language/license/last push) plus the raw README; `blob` pages fetch source files through the contents API (`Accept: application/vnd.github.raw`, bypassing the raw.githubusercontent CDN that is unreachable from mainland networks); `issues`/`pull` pages are out of scope. On API failure (rate limit/403/unhandled path) it falls back to the regular webfetch → Jina Reader chain. The API anonymous tier allows 60 requests/hour; configure `github.api_key` (or `token_list`) to raise it to 5000/hour, sharing the same tokens as the GitHub search engine.
 
+StackExchange, Wikipedia and arXiv use the same routing: StackExchange question pages go through API v2.3 (Markdown bodies, accepted answer first, at most 5 answers and 30 comments); Wikipedia `/wiki/` articles use the MediaWiki extract API (plain-text prose); arXiv `/abs/` and `/html/` pages use the export API (title, authors, abstract, categories, DOI). Any specialist API failure falls back to the regular webfetch → Jina Reader chain; `/pdf/` URLs stay on the PDF parsing branch.
+
 In batch mode (`urls`), each URL is pre-checked and fetched independently; one failure does not affect the others, and results are returned grouped by URL. With only `url`, output is identical to previous versions.
 
 **Scope boundary**: fetching body text of known URLs; to discover new sources, run `smartsearch` first (this tool does not search).
@@ -429,7 +449,7 @@ For remote PDFs or local text extraction without a token, omitting `pages` reque
 
 #### cleanfetch Saved Result Reading
 
-Always registered; accepts only this service's `result_ref`. Start with `cleanfetch(result_ref, offset=0, limit=4096)` and continue with `next_offset` until `eof=true`; each page returns up to 8192 Unicode code points in `content`. No Docker or host file access is needed, and the source is not requested again. Existing `/mcp` authentication applies. References survive MCP session changes but not restart, expiry, cleanup or detected identity/size/modification-time changes. See the [API contract](api.en.md#reading-long-results).
+Always registered; accepts only this service's `result_ref`. Start with `cleanfetch(result_ref, offset=0, limit=4096)` and continue with `next_offset` until `eof=true`; each page returns up to 8192 Unicode code points in `content`. The response carries a single JSON text body and no longer duplicates it in `structuredContent`. No Docker or host file access is needed, and the source is not requested again. Existing `/mcp` authentication applies. References survive MCP session changes but not restart, expiry, cleanup or detected identity/size/modification-time changes. See the [API contract](api.en.md#reading-long-results).
 
 ### `file_search` — Local File Quick Search
 

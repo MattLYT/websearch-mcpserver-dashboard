@@ -7,7 +7,6 @@
 - [Go Module API (server package)](#go-module-api-server-package)
 - [HTTP API](#http-api)
   - [MCP Endpoint](#mcp-endpoint)
-  - [SearXNG Compatible Endpoint](#searxng-compatible-endpoint)
   - [Observability Endpoint](#observability-endpoint)
   - [Admin Endpoints](#admin-endpoints)
 
@@ -62,7 +61,7 @@ Returns the current reference count value.
 func (s *Server) Run(conf config.Config, onListening ...func()) error
 ```
 
-Full startup flow: initializes search engine, MCP routes, SearXNG routes, Admin routes, cache cleanup goroutine, then listens on the port (default `127.0.0.1:8338`) and blocks until `SIGINT`/`SIGTERM` signal or reference count reaches zero. `onListening` callbacks run only after the listener is bound (e.g. write the PID file); a listen failure (e.g. port in use) returns an error instead of panicking. On exit, performs graceful shutdown (stop cache cleanup → HTTP Shutdown → close WebFetch → close SQLite → clean PID file).
+Full startup flow: initializes search engine, MCP routes, Admin routes, cache cleanup goroutine, then listens on the port (default `127.0.0.1:8338`) and blocks until `SIGINT`/`SIGTERM` signal or reference count reaches zero. `onListening` callbacks run only after the listener is bound (e.g. write the PID file); a listen failure (e.g. port in use) returns an error instead of panicking. On exit, performs graceful shutdown (stop cache cleanup → HTTP Shutdown → close WebFetch → close SQLite → clean PID file).
 
 Suitable for CLI or standalone deployment scenarios.
 
@@ -75,6 +74,8 @@ func (s *Server) Handler(conf config.Config) http.Handler
 Only initializes components and returns an `http.Handler` with all routes registered, **without starting the HTTP Server**.
 
 Suitable for embedding scenarios — the caller creates its own `http.Server`, reusing existing port, TLS config, or middleware stack.
+
+**Embedding boundary**: initialization is eager; `Run` returns search-engine/cache construction failures as errors, while `Handler` still panics (fail-fast at startup), so embedded callers should validate config first or recover at the boundary and return their own error. Assembly uses package-level singletons and is designed for one instance per process; multiple `Server` values share the same components, so run separate processes for multiple instances. `Run` returns an error for listen failures and does not panic.
 
 ### Usage Examples
 
@@ -97,6 +98,8 @@ func main() {
 ```
 
 #### Option 2: Embed in Existing HTTP Server
+
+The embedded handler uses the same quota ledger as the standalone HTTP server. Run one WebSearch MCP instance per process. After the host stops accepting requests and drains in-flight requests, call `srv.Close()` to release the server resources.
 
 ```go
 package main
@@ -137,7 +140,10 @@ func main() {
 
     ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
     defer cancel()
-    httpSrv.Shutdown(ctx)
+    // If shutdown times out, the host handles any remaining requests.
+    if err := httpSrv.Shutdown(ctx); err == nil {
+        _ = srv.Close()
+    }
 }
 ```
 
@@ -159,14 +165,14 @@ MCP clients use this endpoint for protocol handshake, tool listing, and tool inv
 
 | Tool | Description | Parameters |
 |------|-------------|------------|
-| `smartsearch` | Web search | `query` (required), `intent` (optional, when LLM is enabled), `time_range` (optional, months; default 3), `fetch_top_n` (optional: omitted → same as before, only engine/provider-provided content (server default 0, configurable), 0 = title+snippet+URL only, 1-5 = obtain page-original text for top N — API engines use the fast path, web engines fetch internally, anti-bot blocks are annotated) |
+| `smartsearch` | Web search | `query` (one of `query`/`queries`), `queries` (batch, up to 5), `intent` (optional, when LLM is enabled), `time_range` (optional, months; default 3), `depth` (`fast`/`balanced`/`deep`), `sources` (`web`/`academic`), `max_chars` (shared body budget), `fetch_top_n` (optional: omitted → same as before, only engine/provider-provided content (server default 0, configurable), 0 = title+snippet+URL only, 1-5 = obtain page-original text for top N — API engines use the fast path, web engines fetch internally, anti-bot blocks are annotated), `include_domains`/`exclude_domains` (optional, up to 20 entries each; host suffix match including subdomains, exclusions win, applied before body fetching and truncation, web only) |
 | `academicsearch` | Academic paper search (arXiv / Crossref / OpenAlex / PubMed / Europe PMC / DBLP / DOAJ, etc.) | `query` (required; a DOI or arXiv id can be passed directly for single-paper lookup, ignoring `time_range`/`page` but respecting enabled sources and requested `engines`), `engines` (optional), `time_range` (optional: `year`/`month`/`week`/`day`), `page` (optional) |
 | `cleanfetch` | URL fetch returns Markdown, or reads saved bodies; always registered | `url`/`urls` (fetch, deduplicated up to 5, requires `cleanfetch.enabled=true`); or `result_ref` with `offset` (default 0) and `limit` (default/0 = 4096, maximum 8192); mutually exclusive modes, paging fields only for references |
 | `pdf_parser` | PDF parsing and local precise archival | `path` (PDF path/URL or existing local package), `pages` (original pages), `task_ref` (resume, mutually exclusive with other inputs except wait/project), `wait_seconds` (0–1800), `output_dir` (optional local package directory). With a token, local PDFs default to whole-document archival in a same-name `.mineru/` beside the source, bounded per call by the page budget. Reuses saved pages/tasks and persists Markdown, images and original ZIPs. Remote PDFs and text extraction without a token retain the default first 20 pages. |
 | `file_search` | Local file quick search over the Everything index (read-only, Windows only) | `query` (required, Everything syntax), `folder` (optional directory scope, Git Bash `/d/code/ai` style accepted), `match_case`/`whole_word`/`match_regex`/`match_diacritics` (optional native filters), `max_results` (default 10, hard cap 20), `page` (page number, default 1), `sort`/`descending`, `exclude` (optional NOT terms), `min_alignment` (optional, overrides the server-side alignment threshold), `time_format` (`datetime`/`iso`/`filetime`) — no enabled switch: registered when the lazy probe of `everything.url` at first MCP client connection succeeds, hidden otherwise; Windows only, not recommended on Linux distributions unless WSL pointing at the Windows host; the `everything.roots` whitelist forcibly scopes searches, and second-stage filtering (alignment re-ranking / noise demotion / threshold) keeps weak matches out of the context |
 
-
 Local archival uploads selected pages to MinerU even when OCR fallback is off. Its package survives temporary `result_ref` expiry; call again with the PDF/package path to obtain a fresh reading reference. An unwritable package directory fails before upload. Agents can inspect and reuse older Markdown without calling the parser.
+
 #### Response Behavior
 
 Structured `cleanfetch` results expose `body.status` (`available` / `empty` / `unavailable` / `unknown`), a stable `reason`, provenance and `paper` identity separately. `available` means usable extracted text, without guaranteeing relevance, truth or sufficiency. Title/navigation shells are rejected while valid short text is retained. Optional `expected_paper` (DOI or arXiv, including a version) checks fetched-body identity independently; omitting it does not claim a specified-paper match. Exact academic lookup exposes `results[].paper`, keeping requested, metadata and body identity separate as `matched` / `mismatch` / `unverified`. A PDF candidate is not an observed PDF; an unobservable response type remains `unknown`.
@@ -223,51 +229,6 @@ claude mcp add --transport http websearch-mcp http://localhost:8338/mcp
 
 ---
 
-### SearXNG Compatible Endpoint
-
-| Property | Value |
-|----------|-------|
-| Path | `GET /searxng/search` |
-| Parameters | `q` — search keyword |
-| Content-Type | `application/json` |
-
-Provides a SearXNG-compatible search interface, works with LiteLLM and similar frameworks.
-
-> **Auth**: when `auth_token` is set, requests must carry `Authorization: Bearer <token>` or `X-API-Key: <token>`, otherwise 401; empty `q` returns 400; no engine available returns 503.
-
-#### Request Example
-
-```
-GET /searxng/search?q=golang+concurrency
-```
-
-#### Response Format
-
-```json
-{
-  "query": "golang concurrency",
-  "results": [
-    {
-      "title": "...",
-      "url": "https://...",
-      "content": "..."
-    }
-  ]
-}
-```
-
-#### LiteLLM Config Example
-
-```yaml
-search_tools:
-  - search_tool_name: searxng-search
-    litellm_params:
-      search_provider: searxng
-      api_base: http://localhost:8338/searxng
-```
-
----
-
 ### Observability Endpoint
 
 | Property | Value |
@@ -275,9 +236,9 @@ search_tools:
 | Path | `GET /metrics` |
 | Content-Type | `text/plain; version=0.0.4; charset=utf-8` |
 
-Read-only aggregates in Prometheus / OpenMetrics text format: today's MCP tool calls (by tool name) and search provider calls (by provider name) with request, success/failure, cache-hit counts and latency buckets. All data comes from the privacy-preserving telemetry store (queries are stored as hashes and keywords only; no URLs, raw text or secrets) and nothing is actively probed.
+Read-only aggregates in Prometheus / OpenMetrics text format. In-process metrics are always available: in-flight HTTP requests, process uptime, goroutine count, heap-allocated bytes and `websearch_telemetry_enabled`. MCP tool calls (by tool name) and search provider calls (by provider name) with request, success/failure, cache-hit counts and latency buckets are aggregated by in-process counters; scraping `/metrics` does not read back SQLite, and the counters accumulate from process start and reset at day rollover. The telemetry store only persists dashboard history (sanitized metadata; queries are stored as hashes and keywords only; no URLs, raw text or secrets), and nothing is actively probed.
 
-- Requires `dashboard.enabled: true` (the telemetry store ships with the dashboard); otherwise 503.
+- Business counters do not require the dashboard and appear as soon as calls are recorded; `websearch_telemetry_enabled` only reports whether SQLite-backed telemetry persistence is enabled (`dashboard.enabled: true` gives 1, disabled gives 0).
 - Read-only and independent of the write guard; accepts `GET` / `HEAD` only.
 - Example: `curl -s http://127.0.0.1:8338/metrics`
 

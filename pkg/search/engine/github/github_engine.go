@@ -5,6 +5,7 @@
 package github
 
 import (
+	"context"
 	"encoding/json"
 	"fmt"
 	"io"
@@ -15,7 +16,9 @@ import (
 	"sync/atomic"
 	"time"
 
+	"websearch/pkg/admission"
 	"websearch/pkg/antirobot"
+	webclient "websearch/pkg/client"
 	"websearch/pkg/i18n"
 	"websearch/pkg/log"
 )
@@ -73,12 +76,14 @@ func NewGitHub(opts GitHubOpts) antirobot.Engine {
 		seen[t] = struct{}{}
 		tokens = append(tokens, t)
 	}
+	routeCooldown, _ := antirobot.AdoptRouteCooldown("github")
 	return &githubEngine{
-		opts:    opts,
-		num:     num,
-		tokens:  tokens,
-		limiter: antirobot.NewRateLimiter(1, perMin),
-		client:  &http.Client{Timeout: 15 * time.Second},
+		opts:          opts,
+		routeCooldown: routeCooldown,
+		num:           num,
+		tokens:        tokens,
+		limiter:       antirobot.NewRateLimiter(1, perMin),
+		client:        &http.Client{Timeout: 15 * time.Second},
 	}
 }
 
@@ -90,8 +95,8 @@ type githubEngine struct {
 	limiter *antirobot.RateLimiter
 	client  *http.Client
 
-	cooldownMu sync.Mutex
-	coolUntil  time.Time // 429/403 限流冷却截止（Retry-After 或 x-ratelimit-reset）
+	cooldownMu    sync.Mutex
+	routeCooldown antirobot.RouteCooldown
 }
 
 func (e *githubEngine) Name() string                    { return "github" }
@@ -113,15 +118,28 @@ type ghSearchResp struct {
 }
 
 func (e *githubEngine) Search(query string, page int, timeRange antirobot.TimeRange) (*antirobot.SearchResponse, error) {
+	return e.SearchContext(context.Background(), query, page, timeRange)
+}
+
+// SearchContext 实现 antirobot.ContextEngine：ctx 取消后请求立即中止，
+// 且被放弃的调用不再写入限流冷却（B4）。
+func (e *githubEngine) SearchContext(ctx context.Context, query string, page int, timeRange antirobot.TimeRange) (*antirobot.SearchResponse, error) {
+	if ctx == nil {
+		ctx = context.Background()
+	}
+	if err := ctx.Err(); err != nil {
+		return nil, err
+	}
 	if rest := e.cooldownRemaining(); rest > 0 {
 		return nil, fmt.Errorf("github: HTTP 403/429 rate-limited (cooling down %.0fs)", rest.Seconds())
 	}
 	if !e.limiter.Allow() {
-		return &antirobot.SearchResponse{Engine: "github", Results: []antirobot.Result{}}, nil
+		// 本端限流：返回哨兵错误而不是「空结果 + nil」（B12）
+		return antirobot.LocalLimitSkipped("github")
 	}
 
 	u := e.buildURL(query, page, timeRange)
-	req, err := http.NewRequest("GET", u, nil)
+	req, err := http.NewRequestWithContext(ctx, "GET", u, nil)
 	if err != nil {
 		return nil, err
 	}
@@ -132,7 +150,7 @@ func (e *githubEngine) Search(query string, page int, timeRange antirobot.TimeRa
 		req.Header.Set("Authorization", "Bearer "+tok)
 	}
 
-	resp, err := e.client.Do(req)
+	resp, err := webclient.Do(e.client, req)
 	if err != nil {
 		return nil, err
 	}
@@ -143,7 +161,9 @@ func (e *githubEngine) Search(query string, page int, timeRange antirobot.TimeRa
 	}
 	// GitHub 限流形态：403（配额耗尽，headers 带提示）与 429（二级限流，Retry-After）。
 	if resp.StatusCode == http.StatusForbidden || resp.StatusCode == http.StatusTooManyRequests {
-		e.enterCooldown(resp)
+		if ctx.Err() == nil && !admission.IsDiagnostic(ctx) {
+			e.enterCooldown(resp)
+		}
 		return nil, fmt.Errorf("github: HTTP %d rate-limited", resp.StatusCode)
 	}
 	if resp.StatusCode != 200 {
@@ -274,20 +294,19 @@ func (e *githubEngine) enterCooldown(resp *http.Response) {
 	if cd > 10*time.Minute {
 		cd = 10 * time.Minute
 	}
-	until := time.Now().Add(cd)
 	e.cooldownMu.Lock()
-	e.coolUntil = until
-	e.cooldownMu.Unlock()
-	antirobot.EnterCooldown(e.Name(), antirobot.HealthKindRateLimit, i18n.T("search.engine.rate_limit_403_429"), until, cd)
+	defer e.cooldownMu.Unlock()
+	if e.routeCooldown.Remaining() < cd {
+		e.routeCooldown = antirobot.EnterCooldown(e.Name(), antirobot.HealthKindRateLimit, i18n.T("search.engine.rate_limit_403_429"), time.Now().Add(cd), cd)
+	}
 }
+
+var _ antirobot.ContextEngine = (*githubEngine)(nil)
 
 func (e *githubEngine) cooldownRemaining() time.Duration {
 	e.cooldownMu.Lock()
 	defer e.cooldownMu.Unlock()
-	if d := time.Until(e.coolUntil); d > 0 {
-		return d
-	}
-	return 0
+	return e.routeCooldown.Remaining()
 }
 
 // parseResetHeader 解析 x-ratelimit-reset（epoch 秒）。

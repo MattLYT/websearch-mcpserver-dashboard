@@ -384,3 +384,43 @@ func TestRawQueryIsNeverStored(t *testing.T) {
 		t.Fatal("expected irreversible query hash")
 	}
 }
+
+func TestSummarizeErrorRedactsAnySearchCredentials(t *testing.T) {
+	msg := "anysearch 402: api_key=as_sk_5d1f0c9a7b3e4d2f8a6c1b0e9d7f3a52 username=temp_user password=K7mQ2xRtbV9d"
+	got := summarizeError(errors.New(msg))
+	for _, secret := range []string{"as_sk_5d1f0c9a7b3e4d2f8a6c1b0e9d7f3a52", "temp_user", "K7mQ2xRtbV9d"} {
+		if strings.Contains(got, secret) {
+			t.Fatalf("summarizeError left %q in %q", secret, got)
+		}
+	}
+}
+
+func TestSummarizeQueryRedactsAnySearchKey(t *testing.T) {
+	_, _, _, _, keywords := summarizeQuery("api_key=as_sk_5d1f0c9a7b3e4d2f8a6c1b0e9d7f3a52")
+	if strings.Contains(keywords, "as_sk_") {
+		t.Fatalf("summarizeQuery leaked key in keywords: %q", keywords)
+	}
+}
+
+// TestOpenWithMaxOpenConns 连接池上限按参数生效，0/负值取包内默认。
+func TestOpenWithMaxOpenConns(t *testing.T) {
+	for _, tc := range []struct {
+		name string
+		in   int
+		want int
+	}{
+		{"explicit", 4, 4},
+		{"zero_falls_back_to_default", 0, DefaultMaxOpenConns},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			s, err := OpenWithMaxOpenConns(filepath.Join(t.TempDir(), "telemetry.db"), 30, tc.in)
+			if err != nil {
+				t.Fatalf("OpenWithMaxOpenConns 失败: %v", err)
+			}
+			defer func() { _ = s.Close() }()
+			if got := s.db.Stats().MaxOpenConnections; got != tc.want {
+				t.Fatalf("MaxOpenConnections = %d, want %d", got, tc.want)
+			}
+		})
+	}
+}

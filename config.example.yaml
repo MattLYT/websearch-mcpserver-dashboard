@@ -12,7 +12,7 @@ port: 8348
 # host: "127.0.0.1"
 
 # 业务端点鉴权 token（可选，默认空 = 不鉴权）
-# 配置后访问 /mcp 与 /searxng/search 需携带 Authorization: Bearer <token> 或 X-API-Key: <token>
+# 配置后访问 /mcp 需携带 Authorization: Bearer <token> 或 X-API-Key: <token>
 # 环境变量: WEBSEARCH_TOKEN
 # auth_token: ""
 
@@ -78,6 +78,25 @@ black_list_host:
 rate_limit:
   per_sec: 3   # 每秒请求数上限（默认 3）
   per_min: 60  # 每分钟请求数上限（默认 60）
+
+# ==============================================
+# 进程内并发准入（默认开启；限定并发，不改变单次请求的结果）
+# 满额时在 queue_wait_ms 内排队，预算耗尽返回“服务繁忙”，避免突发流量
+# 把 goroutine、socket 与页缓冲堆在进程里（瘦虚机 / 多客户端共享时尤其明显）。
+# 显式负数 = 关闭对应限额；调低后并发上限优先于单请求内的多引擎扇出。
+# ==============================================
+limits:
+  max_inflight: 4      # 并发 tools/call 上限（默认 4）；负数 = 不限制
+  max_outbound: 12     # 并发出站请求（搜索/抓取）上限（默认 12）；负数 = 不限制
+  queue_wait_ms: 2000  # 满额后的排队预算（毫秒，默认 2000）；负数 = 立即失败
+
+# 内存回收策略（可选；默认 off 完全沿用 Go 运行时默认值）
+# balanced: GOGC=75，空闲 60s 且堆 >16MB 时 FreeOSMemory 归还系统
+# aggressive: GOGC=40，空闲 10s 且堆 >4MB 即归还（瘦虚机推荐）
+# limit_mb >0 时同时设置 Go 软内存上限（GOMEMLIMIT 语义）
+# memory:
+#   mode: balanced
+#   limit_mb: 0
 
 # ==============================================
 # 百度千帆 AI Search API（mode=baidu/apipool/hybrid 时需要）
@@ -234,6 +253,29 @@ so360:
   # safe_search: 0      # 安全搜索：0=关, 1/2=开（请求带 secure=1）
 
 # ==============================================
+# 搜狗搜索引擎（sogou.com，中文第三索引）
+# 无需 API Key、无需代理（国内直连可用，2026-11-20 出口实测），默认关闭
+# 命中 antispider/验证码时该引擎失败透传，不静默返回空结果
+# ==============================================
+sogou:
+  enabled: false
+  blocked: []    # 搜狗专用屏蔽域名（与 black_list_host 合并）
+  # per_sec: 2          # 每秒限流（默认 2）
+  # per_min: 30         # 每分钟限流（默认 30）
+
+# ==============================================
+# Mojeek 搜索引擎（mojeek.com，独立英文索引）
+# 无需 API Key；页面可能下发 altcha PoW 挑战，引擎内自动求解并缓存 chllg
+# 默认关闭；国际网络直连可用
+# ==============================================
+mojeek:
+  enabled: false
+  blocked: []    # Mojeek 专用屏蔽域名（与 black_list_host 合并）
+  # per_sec: 1          # 每秒限流（默认 1）
+  # per_min: 20         # 每分钟限流（默认 20）
+  # safe_search: 0      # 安全搜索：0=关, 1/2=开（请求 safe=1）
+
+# ==============================================
 # Wikipedia 搜索引擎（MediaWiki API，零 Key，参考型来源）
 # 需代理才能访问（国内直连超时，2026-10-06 出口实测）；代理启用时自动参与搜索
 # ==============================================
@@ -348,6 +390,7 @@ cache:
   # enabled: true
   # storage_path: "D:/data/search_cache.db"
   cleanup_interval: 30
+  max_open_conns: 2         # SQLite 连接池上限（默认 2，上限 32）；每条连接自带约 2 MB 页缓存
 
 # ==============================================
 # 搜索历史（可选，默认关闭；FTS5 全文检索「自己查过的东西」）
@@ -358,6 +401,7 @@ cache:
 #   enabled: true             # 显式 true 启用；关闭时不建库、不注册工具
 #   storage_path: ""          # 未配置时默认 exe 同目录 history/search-history.db
 #   retention_days: 30        # 保留天数，默认 30；过期行每小时自动清理
+#   max_open_conns: 1         # SQLite 连接池上限（默认 1，上限 32）
 
 # ==============================================
 # Jina Reader 配置（可选，用于 cleanfetch 工具回退）
@@ -384,7 +428,7 @@ cleanfetch:
   max_fetch_size_mb: 10     # HEAD 预检最大文件大小（MB），超过拒绝抓取（默认 10）；也是 fetch_top_n 单条正文字节上限
   use_system_proxy: false   # 自动使用系统代理（环境变量+注册表），默认 false
   auto_proxy: true          # 原生 cleanfetch 自动跟随全局代理（含系统代理检测），默认 true；false = 强制直连
-  max_retries: 3            # 最大重试次数（仅 429/502/503），默认 3
+  max_retries: 1            # 最大重试次数（上游对 429/502/503 与传输错误重试），默认 1
 
 # ==============================================
 # PDF 解析工具（基于 go-webfetch，独立于 cleanfetch）
@@ -410,6 +454,14 @@ pdf_parser:
   # mineru_page_limit: 600     # 精准 API 单任务页数上限（默认 600，对齐 MinerU 官方限制）
   # mineru_page_batch_size: 0  # 分批大小：本地 0=按单任务页限；远程 0=不自动分批；10-200=每批页数
   # mineru_page_budget: 0      # 单次调用 MinerU 页数预算（0=等于 mineru_page_limit）；预算耗尽返回已解析部分并提示续读页码
+  # 实验性：PDFium 动态库文本后端（可选）
+  # 把 pdfium.dll（Windows）或 libpdfium.so（Linux）放到 exe 同目录即可；
+  # 动态库按需加载，缺失/加载失败时自动回退纯 Go 解析，不影响默认行为。
+  # pdfium:
+  #   # enabled 三态：省略=自动检测（库存在则启用 fallback）；true=强制启用；false=关闭
+  #   enabled: true
+  #   path: ""                # 相对路径按 exe / exe/third_party/pdfium/<架构> / 配置目录 / 配置目录/third_party/pdfium/<架构> 依次查找；空=平台默认文件名
+  #   mode: fallback          # fallback=本地库失败后试一次；primary=优先 PDFium（实验性）
 
 # ==============================================
 # 日志文件滚动配置（可选）
@@ -428,6 +480,7 @@ log:
 #                         # 设 1-5 = agent 未传参时也默认获取正文（API 引擎走原文传参快速路径，网页引擎内部抓取）
 #   show_meta: true       # 输出中是否显示引擎来源和相关性分数（默认 true）
 #   enhance: true         # 是否启用本地评分增强（RRF 融合 + 词汇对齐 + 域名品质 + 多层 Boost + 阀值过滤），默认 true
+#   primary_source_boost: true # 数据/统计意图下的官方一手源加分（FirstData 式权威层级：.gov/.gov.cn、世界银行、IMF 等），默认 true
 #   relevance_threshold: 0.05  # 增强后相关性阀值，final_score < 该值的结果被过滤（Top-1/每引擎保底不受影响），默认 0.05
 #   inline_max_chars: 32768    # 渲染响应内联字符上限，超限整体落盘临时文件（fetchdata/ 下 search-*.md，保留 7 天），
 #                              # 响应内保留溯源头/统计/路径/读取提示/失败清单；0 = 默认 32768，负数 = 禁用落盘恒内联
@@ -438,7 +491,7 @@ log:
 #   mmr:                       # MMR 多样性重排（打散同话题的高相似结果，如转载/镜像站）
 #     enabled: true            # 总开关（默认 true）
 #     lambda: 0.7              # 相关性-多样性权衡系数 [0,1]，越高越偏相关性，越低越偏多样性（默认 0.7）
-#     target_count: 0          # MMR 后目标条数，0 = 不额外截断（由 max_size 统一截断）
+#     target_count: 0          # MMR 后目标条数，0 = 跟随 max_size（默认 max_size 上限；max_size 不限时不额外截断）
 #   engines:              # 按引擎名配置（引擎名: tavily_api, exa, baidu_api, baidu, so360, bing, google, duckduckgo, anysearch, doubao, yuanbao）
 #     tavily_api:
 #       min_score: 0.5    # Tavily API 最低相关性分数阈值（0 = 不过滤）
@@ -480,6 +533,7 @@ log:
 # ==============================================
 # 零 Key 托管 MCP 级联 hub（可选）
 # mode=mcphub 时作为搜索引擎；fetch_mode 非 off 时增强 cleanfetch（mcphub 模式下复用搜索 hub 的冷却与 Key 池）
+# 调用上游时透传入站 MCP 请求的 User-Agent（agent 宿主的真实 UA）；无则回退内置桌面 UA
 # ==============================================
 # mcp_hub:
 #   enabled: true
@@ -498,8 +552,8 @@ log:
 #                             # 未配置 api_key/sk_list 走匿名档；鉴权失败换下一把 Key，连接/超时冷却并级联
 #     - name: parallel        # 未配置 api_key/sk_list 时走匿名 keyless 档
 #     - name: anysearch       # 国内直连友好；匿名档按出口 IP 限流
-#     - name: exa             # 默认需代理；requires_proxy: false 可强制直连
-#     - name: firecrawl       # 默认需代理；requires_proxy: false 可强制直连
+#     - name: exa             # 有代理则走代理、无代理直连；requires_proxy: true 可硬性要求
+#     - name: firecrawl       # 有代理则走代理、无代理直连；requires_proxy: true 可硬性要求
 
 # ==============================================
 # Apipool 模式配置（可选，mode=apipool 时生效）
@@ -519,6 +573,11 @@ log:
 #     # - yuanbao         # 不在默认列表；有 Key 时显式加入
 #   weights:              # weighted 策略的供应商权重（单 Key 权重，实际权重 = 配置权重 × 当前可用 Key 数累加）
 #                         # 默认值: anysearch=30000, baidu=1500, tavily=1200, exa=1200, doubao=500, yuanbao=0；显式 0 = 不参与加权起始选择
+#   mcphub_fallback: true # 把 mcp_hub 托管 MCP 级联作为后备补充源（默认 false）：
+#                         # 追加在已配置供应商之后、baidu_web 之前，无 Key 也能分摊匿名限流；
+#                         # 也可在 engines 里显式写 mcphub 自行决定位置
+#   mcphub_dedupe: true   # 跳过与 apipool 已启用供应商同源的托管 server（默认 true）
+#                         # 例：apipool 已有 anysearch/exa 时，mcphub 不再重复请求同源，避免叠加 IP 限流
 #     anysearch: 30000
 #     baidu: 1500
 #     tavily: 1200
@@ -533,8 +592,10 @@ log:
 #   enabled: false
 #   storage_path: "./data/dashboard.db"
 #   retention_days: 30
+#   max_open_conns: 1        # 遥测库 SQLite 连接池上限（默认 1，上限 32）
 #   client_projects: {}
 #   secrets_path: "./data/dashboard-secrets.json"
+# 控制中心的免密运行态操作与验密管理操作范围见 dashboard.example.yaml 和 docs/dashboard.md。
 
 # ── Everything 本地文件检索（file_search 工具） ──────────────────────────────
 # 基于 Windows 下 Everything (voidtools) 的 HTTP Server 索引做本地文件快速检索。

@@ -162,19 +162,23 @@ func (e *ExaSearchImpl) search(ctx context.Context, query string) ([]core.Search
 	}
 
 	var resp exaSearchResp
-	key := e.keys.Next()
-	res, err := client.DefaultClient.R().
-		SetContext(ctx).
+	ctx, key, finish, err := e.keys.searchKey(ctx, e.name, query)
+	if err != nil {
+		return nil, err
+	}
+	res, err := client.Request(ctx).
 		SetHeader("x-api-key", key).
 		SetHeader("Content-Type", "application/json").
 		SetBody(req).
 		SetResult(&resp).
 		Post(exaAPIEndpoint)
+	finish(res != nil && res.RawResponse != nil)
 	if err != nil {
-		return nil, &KeyError{Key: key, Err: fmt.Errorf("%s: %w", i18n.T("provider.exa.call_failed"), err)}
+		// 传输层失败与 key 无关（超时/DNS/连接重置），不冷却 key
+		return nil, NewKeyError(KeyErrorTransport, key, fmt.Errorf("%s: %w", i18n.T("provider.exa.call_failed"), err))
 	}
 	if res.StatusCode() != 200 {
-		return nil, &KeyError{Key: key, Err: errors.New(i18n.T("provider.exa.bad_status", "Status", res.StatusCode()))}
+		return nil, NewKeyError(keyErrorKindByStatus(res.StatusCode()), key, errors.New(i18n.T("provider.exa.bad_status", "Status", res.StatusCode())))
 	}
 	if len(resp.Results) == 0 {
 		return nil, errors.New(i18n.T("provider.exa.empty_results"))
@@ -206,7 +210,7 @@ func (e *ExaSearchImpl) MergeContent(query string, results []core.SearchResult) 
 	buf.Grow(1024 * len(results))
 	buf.WriteString(core.MDSearchHeader(query, len(results)))
 	for i, val := range results {
-		if core.ShowMeta {
+		if core.ShowMetaEnabled() {
 			buf.WriteString(core.FormatMDScore(i+1, val.Title, val.Url, val.Engine, core.FormatScore(val.Score), core.FormatDateSource(val.PublishDate, val.DateSource), val.Content))
 		} else {
 			buf.WriteString(core.FormatMD(i+1, val.Title, val.Url, val.Content))

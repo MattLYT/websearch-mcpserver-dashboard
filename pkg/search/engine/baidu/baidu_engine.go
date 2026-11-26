@@ -1,6 +1,8 @@
 package baidu
 
 import (
+	"bytes"
+	"context"
 	"encoding/json"
 	"fmt"
 	"html"
@@ -14,6 +16,7 @@ import (
 	"time"
 
 	"websearch/pkg/antirobot"
+	webclient "websearch/pkg/client"
 )
 
 // ──────────────────────────────────────────────────────────────────────────────
@@ -22,8 +25,9 @@ import (
 // ──────────────────────────────────────────────────────────────────────────────
 
 type baiduEngine struct {
-	opts    BaiduOpts
-	limiter *antirobot.RateLimiter
+	opts     BaiduOpts
+	endpoint string // 测试可覆写；空值使用百度正式入口
+	limiter  *antirobot.RateLimiter
 
 	mu          sync.Mutex
 	client      *http.Client
@@ -31,6 +35,10 @@ type baiduEngine struct {
 	reqCount    int
 	backoff     time.Duration
 	consecFails int
+
+	// 状态代次：每次记录失败递增。请求开始时取快照，成功路径只在
+	// 「本次请求期间没有并发请求记录失败」时清退避（B2）。
+	stateEpoch uint64
 }
 
 var baiduUAs = []string{
@@ -51,11 +59,15 @@ var baiduLangVariants = []string{
 }
 
 const (
-	baiduBaseDelay       = 500 * time.Millisecond
-	baiduJitter          = 800 * time.Millisecond
 	baiduMaxBackoff      = 60 * time.Second
 	baiduSessionLifetime = 30
 	baiduResultsPerPage  = 10
+)
+
+// 前置退避等待参数改为变量：单测需要缩短（生产取值不变）。
+var (
+	baiduBaseDelay = 500 * time.Millisecond
+	baiduJitter    = 800 * time.Millisecond
 )
 
 // ── JSON 响应结构 ──
@@ -72,7 +84,9 @@ type baiduFeed struct {
 }
 
 type baiduResponse struct {
-	Feed baiduFeed `json:"feed"`
+	Feed     baiduFeed `json:"feed"`
+	AntiFlag int       `json:"antiFlag"`
+	Message  string    `json:"message"`
 }
 
 // ── 接口实现 ──
@@ -81,62 +95,118 @@ func (e *baiduEngine) Name() string                    { return "baidu_web" }
 func (e *baiduEngine) Region() antirobot.NetworkRegion { return antirobot.RegionChina }
 
 func (e *baiduEngine) Search(query string, page int, timeRange antirobot.TimeRange) (*antirobot.SearchResponse, error) {
+	return e.SearchContext(context.Background(), query, page, timeRange)
+}
+
+// SearchContext 实现 antirobot.ContextEngine：ctx 取消后请求立即中止，
+// 且被放弃的调用不再推进退避 / 会话轮换（B4）。
+func (e *baiduEngine) SearchContext(ctx context.Context, query string, page int, timeRange antirobot.TimeRange) (*antirobot.SearchResponse, error) {
+	if ctx == nil {
+		ctx = context.Background()
+	}
+	if err := ctx.Err(); err != nil {
+		return nil, err
+	}
 	if !e.limiter.Allow() {
-		return &antirobot.SearchResponse{Engine: "baidu_web", Results: []antirobot.Result{}}, nil
+		// 本端限流：返回哨兵错误而不是「空结果 + nil」（B12）
+		return antirobot.LocalLimitSkipped("baidu_web")
 	}
 
-	e.preDelay()
+	gen := e.stateGen()
+
+	if err := e.preDelay(ctx); err != nil {
+		return nil, err
+	}
 	u := e.buildURL(query, page, timeRange)
 
-	req, err := http.NewRequest("GET", u, nil)
+	req, err := http.NewRequestWithContext(ctx, "GET", u, nil)
 	if err != nil {
 		return nil, err
 	}
-	e.setHeaders(req)
+	sess := e.takeSession()
+	e.setHeaders(req, sess.ua)
 
-	resp, err := e.client.Do(req)
+	resp, err := webclient.Do(sess.client, req)
 	if err != nil {
-		e.recordFail()
+		if ctx.Err() == nil {
+			e.recordFail()
+		}
 		return nil, err
 	}
 	defer resp.Body.Close()
 
 	body, err := io.ReadAll(resp.Body)
 	if err != nil {
-		e.recordFail()
+		if ctx.Err() == nil {
+			e.recordFail()
+		}
 		return nil, err
 	}
 
-	if resp.StatusCode == 429 || resp.StatusCode == 403 {
-		e.recordFail()
-		return nil, fmt.Errorf("HTTP %d", resp.StatusCode)
-	}
-	if resp.StatusCode != 200 {
-		e.recordFail()
+	if resp.StatusCode == 429 || resp.StatusCode == 403 || resp.StatusCode != 200 {
+		if ctx.Err() == nil {
+			e.recordFail()
+		}
 		return nil, fmt.Errorf("HTTP %d", resp.StatusCode)
 	}
 
-	// 检测百度验证码重定向
-	if strings.Contains(resp.Request.URL.String(), "wappass.baidu.com/static/captcha") {
-		e.recordFail()
-		return nil, fmt.Errorf("blocked by Baidu CAPTCHA")
+	// tn=json 正常响应必须是 JSON；验证码跳转 / HTML 页面均按反爬拦截处理，
+	// 避免把挑战页误报成 JSON 解析错误。
+	finalURL := ""
+	if resp.Request != nil && resp.Request.URL != nil {
+		finalURL = resp.Request.URL.String()
+	}
+	if reason := baiduAntiBotReason(finalURL, resp.Header.Get("Content-Type"), body); reason != "" {
+		if ctx.Err() == nil {
+			e.recordFail()
+		}
+		return nil, fmt.Errorf("blocked by Baidu anti-bot (%s)", reason)
 	}
 
 	results, err := e.parseResponse(body)
 	if err != nil {
-		e.recordFail()
+		if ctx.Err() == nil {
+			e.recordFail()
+		}
 		return nil, err
 	}
 
-	e.recordSuccess()
+	if ctx.Err() == nil {
+		e.recordSuccess(gen)
+	}
 
 	if len(e.opts.Blocked) > 0 {
 		results = e.filterBlocked(results)
 	}
 
-	e.rotateSessionIfNeeded()
+	if ctx.Err() == nil {
+		e.rotateSessionIfNeeded()
+	}
 
 	return &antirobot.SearchResponse{Engine: "baidu_web", Results: results}, nil
+}
+
+var _ antirobot.ContextEngine = (*baiduEngine)(nil)
+
+// session 本请求使用的会话快照：client 与 UA 在同一次临界区读取，
+// 保证一次请求不会混用轮换前后的 client / UA（B1）。
+type session struct {
+	client *http.Client
+	ua     string
+}
+
+// takeSession 取会话快照。
+func (e *baiduEngine) takeSession() session {
+	e.mu.Lock()
+	defer e.mu.Unlock()
+	return session{client: e.client, ua: e.ua}
+}
+
+// stateGen 当前状态代次（请求开始时取快照，成功后据此判断期间是否有并发失败）。
+func (e *baiduEngine) stateGen() uint64 {
+	e.mu.Lock()
+	defer e.mu.Unlock()
+	return e.stateEpoch
 }
 
 // ── URL 构造 ──
@@ -154,7 +224,11 @@ func (e *baiduEngine) buildURL(query string, page int, timeRange antirobot.TimeR
 		q.Set("gpc", fmt.Sprintf("stf=%d,%d|stftype=1", past, now))
 	}
 
-	return "https://www.baidu.com/s?" + q.Encode()
+	base := e.endpoint
+	if base == "" {
+		base = "https://www.baidu.com/s"
+	}
+	return base + "?" + q.Encode()
 }
 
 func baiduTimeRangeSeconds(tr antirobot.TimeRange) int {
@@ -174,10 +248,7 @@ func baiduTimeRangeSeconds(tr antirobot.TimeRange) int {
 
 // ── 请求头 ──
 
-func (e *baiduEngine) setHeaders(req *http.Request) {
-	e.mu.Lock()
-	ua := e.ua
-	e.mu.Unlock()
+func (e *baiduEngine) setHeaders(req *http.Request, ua string) {
 	req.Header.Set("User-Agent", ua)
 	req.Header.Set("Accept", baiduAcceptVariants[rand.Intn(len(baiduAcceptVariants))])
 	req.Header.Set("Accept-Language", baiduLangVariants[rand.Intn(len(baiduLangVariants))])
@@ -189,7 +260,7 @@ func (e *baiduEngine) setHeaders(req *http.Request) {
 
 // ── 反爬防御 ──
 
-func (e *baiduEngine) preDelay() {
+func (e *baiduEngine) preDelay(ctx context.Context) error {
 	e.mu.Lock()
 	bo := e.backoff
 	e.mu.Unlock()
@@ -197,20 +268,25 @@ func (e *baiduEngine) preDelay() {
 	if bo > 0 {
 		delay += bo
 	}
-	time.Sleep(delay)
+	return antirobot.SleepCtx(ctx, delay)
 }
 
-func (e *baiduEngine) recordSuccess() {
+// recordSuccess 搜索成功：只在「本次请求期间没有并发请求记录失败」时清退避（B2）。
+func (e *baiduEngine) recordSuccess(since uint64) {
 	e.mu.Lock()
+	defer e.mu.Unlock()
+	if e.stateEpoch != since {
+		return
+	}
 	e.backoff = 0
 	e.consecFails = 0
-	e.mu.Unlock()
 }
 
 func (e *baiduEngine) recordFail() {
 	e.mu.Lock()
 	defer e.mu.Unlock()
 	e.consecFails++
+	e.stateEpoch++
 	bo := baiduBaseDelay * time.Duration(1<<uint(e.consecFails))
 	if bo > baiduMaxBackoff {
 		bo = baiduMaxBackoff
@@ -218,28 +294,80 @@ func (e *baiduEngine) recordFail() {
 	e.backoff = bo
 }
 
+// rotateSessionIfNeeded 会话寿命计数与轮换在同一临界区内完成（B1）。
 func (e *baiduEngine) rotateSessionIfNeeded() {
 	e.mu.Lock()
+	defer e.mu.Unlock()
 	e.reqCount++
-	rotate := e.reqCount >= baiduSessionLifetime
-	e.mu.Unlock()
-	if rotate {
-		e.rotateSession()
+	if e.reqCount >= baiduSessionLifetime {
+		e.rotateSessionLocked()
 	}
 }
 
-func (e *baiduEngine) rotateSession() {
+// rotateSessionLocked 重建会话（调用方已持锁）：client / ua / 计数一起更新。
+func (e *baiduEngine) rotateSessionLocked() {
 	e.client = &http.Client{Timeout: 15 * time.Second}
 	e.ua = baiduUAs[rand.Intn(len(baiduUAs))]
 	e.reqCount = 0
 }
 
+// rotateSession 构造期初始化会话（无并发）。
+func (e *baiduEngine) rotateSession() {
+	e.mu.Lock()
+	defer e.mu.Unlock()
+	e.rotateSessionLocked()
+}
+
 // ── 响应解析 ──
 
+// baiduAntiBotReason 识别百度验证码/挑战页：tn=json 的正常响应应为 JSON，
+// 验证码跳转或 HTML 页面都说明请求被拦截。
+func baiduAntiBotReason(finalURL, contentType string, body []byte) string {
+	u := strings.ToLower(finalURL)
+	for _, marker := range []string{
+		"wappass.baidu.com",
+		"seccaptcha",
+		"bioc-static.cdn.bcebos.com/pages/ds_svcp.html",
+	} {
+		if strings.Contains(u, marker) {
+			return "captcha redirect"
+		}
+	}
+
+	b := bytes.TrimSpace(body)
+	b = bytes.TrimPrefix(b, []byte("\xef\xbb\xbf"))
+	b = bytes.TrimSpace(b)
+	// Content-Type 可能被错误标注；合法 JSON 优先按 JSON 处理，避免误杀。
+	if len(b) > 0 && (b[0] == '{' || b[0] == '[') {
+		return ""
+	}
+
+	ct := strings.ToLower(contentType)
+	if strings.Contains(ct, "text/html") || strings.Contains(ct, "application/xhtml+xml") {
+		return "HTML challenge page"
+	}
+	if len(b) > 0 && b[0] == '<' {
+		return "HTML challenge page"
+	}
+	return ""
+}
+
 func (e *baiduEngine) parseResponse(body []byte) ([]antirobot.Result, error) {
+	if reason := baiduAntiBotReason("", "", body); reason != "" {
+		return nil, fmt.Errorf("blocked by Baidu anti-bot (%s)", reason)
+	}
+
 	var resp baiduResponse
 	if err := json.Unmarshal(body, &resp); err != nil {
 		return nil, fmt.Errorf("JSON parse error: %w", err)
+	}
+
+	if resp.AntiFlag == 1 {
+		msg := strings.TrimSpace(resp.Message)
+		if msg == "" {
+			msg = "antiFlag set"
+		}
+		return nil, fmt.Errorf("blocked by Baidu anti-bot (antiFlag: %s)", msg)
 	}
 
 	if len(resp.Feed.Entry) == 0 {

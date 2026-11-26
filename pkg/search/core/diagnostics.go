@@ -6,6 +6,7 @@ import (
 	"sort"
 	"strings"
 
+	"websearch/pkg/errcode"
 	"websearch/pkg/i18n"
 )
 
@@ -14,6 +15,7 @@ type FailureKind string
 
 const (
 	FailureTimeout   FailureKind = "timeout"    // 请求超时 / 上下文取消
+	FailureQuotaSkip FailureKind = "quota_skip" // local policy skipped the upstream
 	FailureRateLimit FailureKind = "rate_limit" // 429/202/限流冷却
 	FailureChallenge FailureKind = "challenge"  // 验证码 / JS 挑战 / WAF
 	FailureOffTopic  FailureKind = "off_topic"  // 整桶与查询不匹配（诱饵页），被整桶丢弃
@@ -95,11 +97,23 @@ func ShortReason(err error) string {
 	return s
 }
 
-// ClassifyFailure 按错误消息关键词归类失败类型。
-// 各引擎错误消息为中文描述或上游原始信息，按常见关键词匹配；无法归类时为 error。
+// ClassifyFailure 归类失败类型：优先读取错误携带的稳定错误码，未知时回落到
+// 中英关键词匹配（兼容尚未接错误码的引擎与上游原始错误）。
 func ClassifyFailure(err error) FailureKind {
 	if err == nil {
 		return FailureError
+	}
+	switch errcode.CodeOf(err) {
+	case errcode.Timeout:
+		return FailureTimeout
+	case errcode.RateLimit:
+		return FailureRateLimit
+	case errcode.QuotaSkip:
+		return FailureQuotaSkip
+	case errcode.Challenge:
+		return FailureChallenge
+	case errcode.OffTopic:
+		return FailureOffTopic
 	}
 	msg := strings.ToLower(err.Error())
 	switch {
@@ -171,6 +185,7 @@ func (d *SearchDiagnostics) FormatFilterDrops() string {
 const (
 	FilterDropDedup     = "去重"
 	FilterDropMinScore  = "min_score"
+	FilterDropDomain    = "domain_filter"
 	FilterDropMaxSize   = "engine_max_size"
 	FilterDropGlobalMax = "global_max_size"
 	FilterDropEnhance   = "relevance_threshold"

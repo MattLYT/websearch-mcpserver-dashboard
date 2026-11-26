@@ -1,10 +1,10 @@
 package config
 
 import (
+	"bytes"
 	"crypto/sha256"
 	"crypto/subtle"
 	"encoding/hex"
-	"encoding/json"
 	"errors"
 	"fmt"
 	"maps"
@@ -40,6 +40,7 @@ const (
 // ── 顶层配置 ──
 
 type Config struct {
+	credentials        *credentialSnapshot
 	Port               int                 `mapstructure:"port"`
 	Host               string              `mapstructure:"host"`                 // 监听地址，默认 127.0.0.1；"0.0.0.0" 才对所有网卡开放
 	AuthToken          string              `mapstructure:"auth_token"`           // 业务端点 Bearer token，空 = 不鉴权；环境变量 WEBSEARCH_TOKEN
@@ -52,6 +53,8 @@ type Config struct {
 	Network            string              `mapstructure:"network"`         // 学术搜索适配区域: china / international，不是网页来源或豆包过滤
 	BlackListHost      []string            `mapstructure:"black_list_host"` // 全局屏蔽站点
 	RateLimit          RateLimitConfig     `mapstructure:"rate_limit"`      // 全局限流配置
+	Limits             LimitsConfig        `mapstructure:"limits"`          // 进程内并发准入（瘦虚机/多客户端共享时的资源上限）
+	Memory             MemoryConfig        `mapstructure:"memory"`          // 可选内存策略：更积极的 GC 与空闲归还 OS
 	Baidu              BaiduConfig         `mapstructure:"baidu"`
 	Tavily             TavilyConfig        `mapstructure:"tavily"`
 	Exa                ExaConfig           `mapstructure:"exa"`
@@ -68,6 +71,8 @@ type Config struct {
 	Log                LogConfig           `mapstructure:"log"`
 	Bing               BingConfig          `mapstructure:"bing"`
 	So360              So360Config         `mapstructure:"so360"`
+	Sogou              SogouConfig         `mapstructure:"sogou"`
+	Mojeek             MojeekConfig        `mapstructure:"mojeek"`
 	Wikipedia          WikipediaConfig     `mapstructure:"wikipedia"`
 	GoogleNews         GoogleNewsConfig    `mapstructure:"google_news"`
 	DuckDuckGo         DuckDuckGoConfig    `mapstructure:"duckduckgo"`
@@ -364,6 +369,25 @@ type So360Config struct {
 	SafeSearch int      `mapstructure:"safe_search"` // 0=关, 1/2=开（请求带 secure=1）
 }
 
+// SogouConfig 搜狗搜索（sogou.com）配置。
+// 国内直连可用（2026-11-20 出口实测：200 + 自然结果），无需代理。
+type SogouConfig struct {
+	Enabled bool     `mapstructure:"enabled"` // 总开关（默认 false）
+	Blocked []string `mapstructure:"blocked"` // 搜狗专用屏蔽域名（与 black_list_host 合并）
+	PerSec  int      `mapstructure:"per_sec"` // 每秒限流（默认 2）
+	PerMin  int      `mapstructure:"per_min"` // 每分钟限流（默认 30）
+}
+
+// MojeekConfig Mojeek（mojeek.com）配置。
+// 独立英文索引；页面可能返回 altcha PoW 挑战，引擎内自动求解并缓存 chllg。
+type MojeekConfig struct {
+	Enabled    bool     `mapstructure:"enabled"`     // 总开关（默认 false）
+	Blocked    []string `mapstructure:"blocked"`     // Mojeek 专用屏蔽域名
+	PerSec     int      `mapstructure:"per_sec"`     // 每秒限流（默认 1）
+	PerMin     int      `mapstructure:"per_min"`     // 每分钟限流（默认 20）
+	SafeSearch int      `mapstructure:"safe_search"` // 0=关, 1/2=开（请求 safe=1）
+}
+
 // WikipediaConfig 维基百科引擎配置（MediaWiki API，零 Key）。
 // 国内出口需代理（2026-10-06 实测直连超时、代理 200），与 DDG 同策略：
 // 无可用代理解析时跳过注册。
@@ -417,6 +441,65 @@ type GoogleConfig struct {
 type RateLimitConfig struct {
 	PerSec int `mapstructure:"per_sec"` // 每秒请求数上限（默认 3）
 	PerMin int `mapstructure:"per_min"` // 每分钟请求数上限（默认 60）
+}
+
+// LimitsConfig 进程内并发准入控制：用带缓冲 channel 给 MCP 工具调用与出站
+// 搜索/抓取各设一道闸门，超出时在队列预算内等待，预算耗尽即快速失败。
+// 限额只约束并发，不改变单次请求的行为与结果；零值取保守默认，负值显式关闭。
+type LimitsConfig struct {
+	MaxInflight int `mapstructure:"max_inflight"`  // 并发 tools/call 上限；0=默认 4，负数=不限制
+	MaxOutbound int `mapstructure:"max_outbound"`  // 并发出站请求（搜索/抓取）上限；0=默认 12，负数=不限制
+	QueueWaitMS int `mapstructure:"queue_wait_ms"` // 满额后的排队预算（毫秒）；0=默认 2000，负数=不等待
+}
+
+// MemoryConfig 可选内存回收策略。默认 off：完全沿用 Go 运行时默认值。
+// balanced / aggressive 降低 GC 触发阈值，并在无工具调用、空闲达到预设窗口
+// 且堆仍高于下限时调用 debug.FreeOSMemory 把空闲堆归还系统（瘦虚机适用）。
+type MemoryConfig struct {
+	Mode    string `mapstructure:"mode"`     // off（默认）/ balanced / aggressive
+	LimitMB int    `mapstructure:"limit_mb"` // >0 时设置 Go 软内存上限（GOMEMLIMIT 语义）
+}
+
+const (
+	defaultMaxInflight = 4
+	defaultMaxOutbound = 12
+	defaultQueueWaitMS = 2000
+)
+
+// MaxInflightOrDefault 返回 tools/call 并发上限。
+func (c LimitsConfig) MaxInflightOrDefault() int {
+	switch {
+	case c.MaxInflight < 0:
+		return 0
+	case c.MaxInflight == 0:
+		return defaultMaxInflight
+	default:
+		return c.MaxInflight
+	}
+}
+
+// MaxOutboundOrDefault 返回出站请求并发上限。
+func (c LimitsConfig) MaxOutboundOrDefault() int {
+	switch {
+	case c.MaxOutbound < 0:
+		return 0
+	case c.MaxOutbound == 0:
+		return defaultMaxOutbound
+	default:
+		return c.MaxOutbound
+	}
+}
+
+// QueueWait 返回满额后的排队预算；负值 = 不排队，立即失败。
+func (c LimitsConfig) QueueWait() time.Duration {
+	switch {
+	case c.QueueWaitMS < 0:
+		return 0
+	case c.QueueWaitMS == 0:
+		return defaultQueueWaitMS * time.Millisecond
+	default:
+		return time.Duration(c.QueueWaitMS) * time.Millisecond
+	}
 }
 
 // ── 学术引擎配置 ──
@@ -496,7 +579,23 @@ type CleanFetchConfig struct {
 	MaxFetchSizeMB int    `mapstructure:"max_fetch_size_mb"` // 最大抓取文件大小（MB），HEAD 预检用，默认 10
 	UseSystemProxy bool   `mapstructure:"use_system_proxy"`  // 自动使用系统代理（默认 false）
 	AutoProxy      *bool  `mapstructure:"auto_proxy"`        // 原生抓取是否自动跟随全局代理（默认 true）
-	MaxRetries     int    `mapstructure:"max_retries"`       // 最大重试次数（默认 3）
+	MaxRetries     int    `mapstructure:"max_retries"`       // 最大重试次数（默认 1；上游对 429/502/503 与传输错误重试）
+}
+
+// OutputDir resolves the directory shared by cleanfetch files and smartsearch dumps.
+func (c CleanFetchConfig) OutputDir() string {
+	if c.FileOutputDir != "" {
+		return c.FileOutputDir
+	}
+	return filepath.Join(ExeBaseDir(), "fetchdata")
+}
+
+// OutputTTL resolves the retention time for regular cleanfetch output files.
+func (c CleanFetchConfig) OutputTTL() time.Duration {
+	if ttl := time.Duration(c.FileTTL) * time.Hour; ttl > 0 {
+		return ttl
+	}
+	return 24 * time.Hour
 }
 
 // AutoProxyEnabled 报告原生 cleanfetch 是否自动跟随全局代理，默认开启。
@@ -527,6 +626,38 @@ type PDFParserConfig struct {
 	// 0 = 默认等于 mineru_page_limit（即一次调用最多消耗一个单任务的页数额度）；
 	// 正数可放宽（如 1200 允许两批）或收紧。预算耗尽时返回已解析部分并提示续读页码。
 	MinerUPageBudget int `mapstructure:"mineru_page_budget"`
+
+	// PDFium 可选动态库文本后端（实验性）。省略 enabled 时自动检测，
+	// 库不存在则保持默认纯 Go 行为。
+	PDFium PDFiumConfig `mapstructure:"pdfium"`
+}
+
+// PDFiumConfig 控制可选的 PDFium 动态库文本后端。
+// 动态库按需懒加载；Win/Linux 默认在 exe 目录、配置目录查找
+// pdfium.dll / libpdfium.so。
+type PDFiumConfig struct {
+	// Enabled 三态开关：nil=自动检测（动态库存在则启用 fallback）；
+	// true=强制启用；false=关闭。
+	Enabled *bool  `mapstructure:"enabled"`
+	Path    string `mapstructure:"path"` // 相对路径（按搜索目录解析）或绝对路径；空=平台默认文件名
+	Mode    string `mapstructure:"mode"` // fallback（默认：本地库失败后试一次）/ primary（优先 PDFium）
+}
+
+// IsEnabled 返回是否应构造 PDFium 后端。零值（nil）为自动检测：
+// 构造后仍由懒加载器在首次使用时检查动态库是否存在。
+func (c PDFiumConfig) IsEnabled() bool {
+	return c.Enabled == nil || *c.Enabled
+}
+
+// Explicit 报告用户是否显式设置了 enabled（用于区分「自动检测」与「强制启用」）。
+func (c PDFiumConfig) Explicit() bool { return c.Enabled != nil }
+
+// GetMode 返回归一化后的 PDFium 接入模式，未知值按 fallback 处理。
+func (c PDFiumConfig) GetMode() string {
+	if strings.EqualFold(strings.TrimSpace(c.Mode), "primary") {
+		return "primary"
+	}
+	return "fallback"
 }
 
 // GetMaxPages 返回省略 pages 时一次最多解析的页数，默认 20。
@@ -626,6 +757,24 @@ type ProxyConfig struct {
 	autoDisabled bool // Load() 中设置：用户显式 enabled: false 时为 true，跳过自动检测
 }
 
+// EnabledSetting returns nil for automatic detection, true for explicit proxy
+// activation and false for explicit disabling.
+func (c ProxyConfig) EnabledSetting() *bool {
+	if c.autoDisabled {
+		return new(false)
+	}
+	if c.Enabled {
+		return new(true)
+	}
+	return nil
+}
+
+// SetEnabled applies the startup interpretation of the optional proxy switch.
+func (c *ProxyConfig) SetEnabled(enabled *bool) {
+	c.Enabled = enabled != nil && *enabled
+	c.autoDisabled = enabled != nil && !*enabled
+}
+
 // UpstreamResolver 返回 API 供应商上游请求使用的代理解析器。
 // api_providers 未启用时返回 nil（调用方据此强制直连）；启用时与引擎层
 // 共用同一套 enabled/endpoint/自动检测解析。
@@ -718,14 +867,43 @@ type CacheConfig struct {
 	Enabled         *bool  `mapstructure:"enabled"`          // 缓存总开关（默认 nil = 关闭；显式 true 启用并按 storage_path 或默认路径建库）
 	StoragePath     string `mapstructure:"storage_path"`     // SQLite 数据库文件存储路径（空 = exe 同目录 cache/websearch-cache.db）
 	CleanupInterval int    `mapstructure:"cleanup_interval"` // 清理间隔（分钟），默认30分钟，最大360分钟
+	// MaxOpenConns SQLite 连接池上限，默认 2；<=0 取默认，超过 32 按 32 处理。
+	// 每条连接自带一份页缓存（SQLite 默认 2 MB），调大等于放宽常驻内存。
+	MaxOpenConns int `mapstructure:"max_open_conns"`
+}
+
+// GetMaxOpenConns 返回缓存库连接池上限（0/负值 = 用 cache 包内默认）。
+func (c CacheConfig) GetMaxOpenConns() int { return normalizeMaxOpenConns(c.MaxOpenConns) }
+
+// maxSQLiteOpenConns SQLite 连接池上限的硬顶。三个库（cache / search_history /
+// dashboard 遥测）各按需取值，这里只防误配把文件句柄与页缓存打满；
+// 正常部署远达不到，用户仍可在 1..32 内自由调整。
+const maxSQLiteOpenConns = 32
+
+// normalizeMaxOpenConns 归一化连接池上限：0/负值统一为 0（由各库按自身默认解析），
+// 超过硬顶按硬顶截断，其余原样透传。
+func normalizeMaxOpenConns(n int) int {
+	switch {
+	case n <= 0:
+		return 0
+	case n > maxSQLiteOpenConns:
+		return maxSQLiteOpenConns
+	default:
+		return n
+	}
 }
 
 // DashboardConfig controls the local-only observability dashboard. It does not
 // enable active provider probes; all health observations come from real calls.
 type DashboardConfig struct {
-	Enabled       bool   `mapstructure:"enabled"`
-	StoragePath   string `mapstructure:"storage_path"`
-	RetentionDays int    `mapstructure:"retention_days"`
+	overlayPath     string
+	overlaySettings map[string]struct{}
+	Enabled         bool   `mapstructure:"enabled"`
+	StoragePath     string `mapstructure:"storage_path"`
+	RetentionDays   int    `mapstructure:"retention_days"`
+	// MaxOpenConns 遥测库（dashboard storage_path）连接池上限，默认 1；
+	// <=0 取默认，超过 32 按 32 处理。
+	MaxOpenConns int `mapstructure:"max_open_conns"`
 	// ClientProjects supplies explicit project labels for clients without per-request headers.
 	ClientProjects map[string]string `mapstructure:"client_projects"`
 	SecretsPath    string            `mapstructure:"secrets_path"`
@@ -736,7 +914,7 @@ type DashboardConfig struct {
 	// AllowedNetworks 显式放行可「查看」控制台的来源网段（CIDR，如 192.168.1.0/24）。
 	// 空列表 = 仅本机 loopback 可访问；不授予写权限。
 	AllowedNetworks []string `mapstructure:"allowed_networks"`
-	// WriteAllowedNetworks grants password-protected writes from explicit IPs/CIDRs.
+	// WriteAllowedNetworks permits runtime actions and authenticated administrative writes from explicit IPs/CIDRs.
 	// Empty lists or invalid entries fail closed to loopback-only writes.
 	WriteAllowedNetworks []string `mapstructure:"write_allowed_networks"`
 	// Shortcut 控制快捷方式落位行为（Windows）：desktop（默认，桌面）/
@@ -744,8 +922,8 @@ type DashboardConfig struct {
 	// 删除已知位置）。start/open/install 都会按当前配置与 exe 路径校正
 	// .lnk；uninstall 始终清理全部已知位置。
 	Shortcut string `mapstructure:"shortcut"`
-	// AdminPassword 是写操作（设置/密钥/重启/清缓存/额度管理）的口令，必须在
-	// config.yaml 显式配置。出于安全考虑它不在控制台设置页的白名单里，也不能
+	// AdminPassword 是写操作（设置/密钥/重启/备份恢复/额度账本）的口令，必须在
+	// dashboard.yaml 显式配置。出于安全考虑它不在控制台设置页的白名单里，也不能
 	// 写入 secrets 覆盖文件——即 WebUI 永远无法读取或修改它。二选一：明文或
 	// SHA-256 十六进制（admin_password_sha256 = sha256(明文) 的小写十六进制）。
 	// AdminUsername 是可选的管理员用户名：仅当显式配置时，写请求才必须携带
@@ -850,6 +1028,31 @@ type QuotasConfig struct {
 	ResetDay int `mapstructure:"reset_day"`
 	// Limits 每供应商调用次数上限；未配置的供应商使用 DefaultQuotaLimit。
 	Limits map[string]int `mapstructure:"limits"`
+	// EnforceProviders opts named, keyed web search providers into routing hard limits.
+	EnforceProviders []string `mapstructure:"enforce_providers"`
+}
+
+// QuotaSearchProviders lists the keyed search routes whose usage this process can account for.
+func QuotaSearchProviders() []string {
+	return []string{"anysearch", "baidu", "doubao", "exa", "keenable", "tavily", "tinyfish", "yuanbao"}
+}
+
+func (q QuotasConfig) Enforces(provider string) bool {
+	for _, name := range q.EnforceProviders {
+		if strings.EqualFold(strings.TrimSpace(name), provider) {
+			return true
+		}
+	}
+	return false
+}
+
+func (q QuotasConfig) HasSearchEnforcement() bool {
+	for _, provider := range QuotaSearchProviders() {
+		if q.Enforces(provider) {
+			return true
+		}
+	}
+	return false
 }
 
 // DefaultQuotaLimit 是未显式配置 limits 的供应商的默认上限（次/周期）。
@@ -918,11 +1121,21 @@ func (q QuotasConfig) NextReset(now time.Time) time.Time {
 	}
 }
 
+// OverlayOverridesSetting reports whether the standalone dashboard file supplied
+// the effective value of an editable dashboard setting.
+func (d DashboardConfig) OverlayOverridesSetting(path string) bool {
+	_, present := d.overlaySettings[path]
+	return present
+}
+
 // AdminPasswordConfigured 报告管理员口令是否已显式配置。
-// 未配置时所有写端点直接禁用（返回 403），这是安全的默认。
+// 未配置时需管理员身份的端点禁用（返回 403），这是安全的默认。
 func (d DashboardConfig) AdminPasswordConfigured() bool {
 	return d.AdminPassword != "" || d.AdminPasswordSHA256 != ""
 }
+
+// GetMaxOpenConns 返回遥测库连接池上限（0/负值 = 用 telemetry 包内默认）。
+func (d DashboardConfig) GetMaxOpenConns() int { return normalizeMaxOpenConns(d.MaxOpenConns) }
 
 // GetShortcut 归一化快捷方式落位配置：desktop（默认）/ start / both / off。
 // 非法值回退 desktop（向后兼容：旧配置无该字段 = 桌面快捷方式）。
@@ -974,16 +1187,17 @@ type LogConfig struct {
 
 // SmartSearchConfig smartsearch 工具高级配置。
 type SmartSearchConfig struct {
-	MaxSize            int                          `mapstructure:"max_size"`            // 全局最大结果数（按 score 排序后截断），0 = 不限
-	FetchTopN          int                          `mapstructure:"fetch_top_n"`         // 服务端默认抓取正文条数（agent 未传 fetch_top_n 参数时生效），默认 0 = 与旧版一致不抓取；1-5 = 一次搜索即含正文
-	ShowMeta           bool                         `mapstructure:"show_meta"`           // 输出中是否显示引擎来源和 score（默认 true）
-	Enhance            *bool                        `mapstructure:"enhance"`             // 是否启用 Wigolo 本地评分增强（RRF+词汇对齐+域名品质+多层 Boost），默认 true
-	RelevanceThreshold float64                      `mapstructure:"relevance_threshold"` // 增强评分后的相关性阀值，低于此值丢弃（Top-1/每引擎保底），默认 0.05
-	InlineMaxChars     int                          `mapstructure:"inline_max_chars"`    // 渲染响应内联字符上限，超限整体落盘临时文件（0 = 默认 32768，负数 = 禁用落盘）
-	OffTopicGuard      string                       `mapstructure:"off_topic_guard"`     // off-topic 整桶守卫模式：shadow（默认，只记录不丢弃）/ enforce（拦截）/ off
-	EngineTimeoutSec   int                          `mapstructure:"engine_timeout_sec"`  // 单引擎软超时（秒），默认 10；负数 = 只依赖请求 ctx 死线
-	MMR                MMRConfig                    `mapstructure:"mmr"`                 // MMR 多样性重排配置
-	Engines            map[string]SmartSearchEngine `mapstructure:"engines"`             // 按引擎名配置
+	MaxSize            int                          `mapstructure:"max_size"`             // 全局最大结果数（按 score 排序后截断），0 = 不限
+	FetchTopN          int                          `mapstructure:"fetch_top_n"`          // 服务端默认抓取正文条数（agent 未传 fetch_top_n 参数时生效），默认 0 = 与旧版一致不抓取；1-5 = 一次搜索即含正文
+	ShowMeta           bool                         `mapstructure:"show_meta"`            // 输出中是否显示引擎来源和 score（默认 true）
+	Enhance            *bool                        `mapstructure:"enhance"`              // 是否启用 Wigolo 本地评分增强（RRF+词汇对齐+域名品质+多层 Boost），默认 true
+	PrimarySourceBoost *bool                        `mapstructure:"primary_source_boost"` // 数据/统计意图下的官方一手源加分（FirstData 式权威层级），默认 true
+	RelevanceThreshold float64                      `mapstructure:"relevance_threshold"`  // 增强评分后的相关性阀值，低于此值丢弃（Top-1/每引擎保底），默认 0.05
+	InlineMaxChars     int                          `mapstructure:"inline_max_chars"`     // 渲染响应内联字符上限，超限整体落盘临时文件（0 = 默认 32768，负数 = 禁用落盘）
+	OffTopicGuard      string                       `mapstructure:"off_topic_guard"`      // off-topic 整桶守卫模式：shadow（默认，只记录不丢弃）/ enforce（拦截）/ off
+	EngineTimeoutSec   int                          `mapstructure:"engine_timeout_sec"`   // 单引擎软超时（秒），默认 10；负数 = 只依赖请求 ctx 死线
+	MMR                MMRConfig                    `mapstructure:"mmr"`                  // MMR 多样性重排配置
+	Engines            map[string]SmartSearchEngine `mapstructure:"engines"`              // 按引擎名配置
 }
 
 // off-topic 整桶守卫三态（P1-7 回查处置，2026-10-06 用户拍板：默认 shadow）。
@@ -1038,13 +1252,18 @@ func (c SmartSearchConfig) InlineMaxCharsOrDefault() (limit int, enabled bool) {
 	return c.InlineMaxChars, true
 }
 
+// PrimarySourceBoostEnabled 数据/统计意图下的官方一手源加分开关，未配置时默认开启。
+func (c SmartSearchConfig) PrimarySourceBoostEnabled() bool {
+	return c.PrimarySourceBoost == nil || *c.PrimarySourceBoost
+}
+
 // MMRConfig MMR（Maximal Marginal Relevance）多样性重排配置。
 // 在评分流水线阀值过滤之后、maxSize 截断之前执行，
 // 用于打散同一话题的多条高相似结果。
 type MMRConfig struct {
 	Enabled     bool    `mapstructure:"enabled"`      // MMR 重排开关（默认 true）
 	Lambda      float64 `mapstructure:"lambda"`       // 相关性-多样性权衡系数 [0,1]，越高越偏相关性，默认 0.7
-	TargetCount int     `mapstructure:"target_count"` // MMR 后的目标条数，0 = 不额外截断（由 max_size 统一截断）
+	TargetCount int     `mapstructure:"target_count"` // MMR 后的目标条数，0 = 跟随 max_size（全局 max_size > 0 时以此为上限；max_size 不限时与旧行为一致不额外截断）
 }
 
 // SmartSearchEngine 单引擎的 smartsearch 配置。
@@ -1059,6 +1278,13 @@ type ApipoolConfig struct {
 	Strategy string         `mapstructure:"strategy"` // "round-robin"(默认) / "priority" / "weighted"
 	Engines  []string       `mapstructure:"engines"`  // 供应商优先级顺序（默认: anysearch, baidu, tavily, exa）
 	Weights  map[string]int `mapstructure:"weights"`  // weighted 策略的供应商权重（单 Key 权重，实际权重按可用 Key 数累加）
+	// MCPHubFallback 把 mcp_hub 托管 MCP 级联作为后备补充供应商：追加在已配置
+	// 供应商之后、baidu_web 之前，无需 API Key，可提供额外匿名用量。
+	// 显式在 engines 里写 mcphub 可自行决定其位置（默认关闭）。
+	MCPHubFallback bool `mapstructure:"mcphub_fallback"`
+	// MCPHubDedupe 让 mcphub 跳过于 apipool 已启用供应商同源的托管 server
+	// （如 anysearch / exa），避免同一出口 IP 被重复计数触发限流。默认开启。
+	MCPHubDedupe *bool `mapstructure:"mcphub_dedupe"`
 }
 
 // GetApipoolStrategy 返回 apipool 策略，默认 round-robin。
@@ -1083,6 +1309,11 @@ func (c ApipoolConfig) GetEngines() []string {
 		return engines
 	}
 	return []string{"anysearch", "baidu", "tavily", "exa"}
+}
+
+// DedupeMCPHubSources 报告是否要跳过于 apipool 同源的托管 server（默认跳过）。
+func (c ApipoolConfig) DedupeMCPHubSources() bool {
+	return c.MCPHubDedupe == nil || *c.MCPHubDedupe
 }
 
 // GetWeights 返回 weighted 策略的供应商权重（供应商名 → 单 Key 权重），
@@ -1172,7 +1403,12 @@ type SearchHistoryConfig struct {
 	Enabled       *bool  `mapstructure:"enabled"`        // 显式 true 启用并注册 search_history 工具
 	StoragePath   string `mapstructure:"storage_path"`   // 默认 exe 同目录 history/search-history.db
 	RetentionDays int    `mapstructure:"retention_days"` // 保留天数，默认 30；负值按默认处理
+	// MaxOpenConns SQLite 连接池上限，默认 1；<=0 取默认，超过 32 按 32 处理。
+	MaxOpenConns int `mapstructure:"max_open_conns"`
 }
+
+// GetMaxOpenConns 返回历史库连接池上限（0/负值 = 用 history 包内默认）。
+func (c SearchHistoryConfig) GetMaxOpenConns() int { return normalizeMaxOpenConns(c.MaxOpenConns) }
 
 // SearchHistoryEnabled 返回搜索历史总开关，默认关闭。
 func (c Config) SearchHistoryEnabled() bool {
@@ -1244,50 +1480,119 @@ func (c Config) GetRateLimitPerMin() int {
 // ── 配置加载 ──
 
 func Load(configPath string) (*Config, error) {
-	viper.SetConfigName("config")
-	viper.SetConfigType("yaml")
+	v := viper.New()
+	v.SetConfigName("config")
+	v.SetConfigType("yaml")
 
 	// 优先使用环境变量指定的配置文件
 	envConfigPath := os.Getenv("WEBSEARCH_CONFIG")
 	if envConfigPath != "" {
-		viper.SetConfigFile(envConfigPath)
+		v.SetConfigFile(envConfigPath)
 	} else if configPath != "" {
-		viper.SetConfigFile(configPath)
+		v.SetConfigFile(configPath)
 	} else {
-		viper.AddConfigPath(".")
+		v.AddConfigPath(".")
 		if exePath, err := os.Executable(); err == nil {
 			if exeDir := filepath.Dir(exePath); exeDir != "" {
-				viper.AddConfigPath(exeDir)
+				v.AddConfigPath(exeDir)
 			}
 		}
 	}
 
-	err := viper.ReadInConfig()
+	err := v.ReadInConfig()
 	if err != nil {
 		return nil, fmt.Errorf("read config file failed: %w", err)
 	}
 
-	if cfgFile := viper.ConfigFileUsed(); cfgFile != "" {
+	if cfgFile := v.ConfigFileUsed(); cfgFile != "" {
 		configDir = filepath.Dir(cfgFile)
 		configFile = cfgFile
 	}
 
-	viper.SetEnvPrefix("APP")
-	viper.AutomaticEnv()
-	_ = viper.BindEnv("baidu.api_key", "BAIDU_SK")
-	_ = viper.BindEnv("tavily.api_key", "TAVILY_SK")
-	_ = viper.BindEnv("exa.api_key", "EXA_API_KEY")
-	_ = viper.BindEnv("anysearch.api_key", "ANYSEARCH_API_KEY")
-	_ = viper.BindEnv("doubao.api_key", "DOUBAO_SEARCH_API_KEY")
-	_ = viper.BindEnv("yuanbao.api_key", "TENCENTCLOUD_WSA_APIKEY")
-	_ = viper.BindEnv("llm.base_url", "LLM_BASE_URL")
-	_ = viper.BindEnv("llm.api_key", "LLM_API_KEY")
-	_ = viper.BindEnv("pdf_parser.mineru_token", "MINERU_TOKEN")
-	_ = viper.BindEnv("academic.unpaywall_email", "UNPAYWALL_EMAIL")
-	_ = viper.BindEnv("academic.openalex_api_key", "OPENALEX_API_KEY")
-	_ = viper.BindEnv("language", "WEBCRAWLER_LANGUAGE")
+	conf, err := decodeMainConfig(v)
+	if err != nil {
+		return nil, err
+	}
+	dashboardExplicit = v.IsSet("dashboard.enabled")
+	dashboardOverlayFile = ""
+	conf.Dashboard.overlayPath = DashboardOverlayPath(conf)
+	applyDashboardOverlay(conf, conf.Dashboard.overlayPath)
+	applyDashboardSecretsAt(conf, conf.GetDashboardSecretsPath())
+	return conf, nil
+}
+
+// SettingsFilePaths identifies the startup overlay and credentials file to keep during settings edits.
+type SettingsFilePaths struct {
+	Overlay string
+	Secrets string
+}
+
+// SettingsFilePaths returns the overlay selected at startup and the credential
+// file resolved by the running configuration.
+func (c Config) SettingsFilePaths() SettingsFilePaths {
+	return SettingsFilePaths{Overlay: c.Dashboard.overlayPath, Secrets: c.GetDashboardSecretsPath()}
+}
+
+// ErrSettingsPathsChanged reports a pending change that requires restarting before editing.
+var ErrSettingsPathsChanged = errors.New("settings file paths changed")
+
+func sameSettingsPath(a, b string) bool {
+	left, leftErr := filepath.Abs(a)
+	right, rightErr := filepath.Abs(b)
+	return leftErr == nil && rightErr == nil && left == right
+}
+
+// DecodeSettingsCandidate evaluates configuration documents with the startup loader without
+// changing the running process configuration, file selection or explicit dashboard flags.
+func DecodeSettingsCandidate(main, overlay []byte, paths SettingsFilePaths) (*Config, error) {
+	v := viper.New()
+	v.SetConfigType("yaml")
+	if err := v.ReadConfig(bytes.NewReader(main)); err != nil {
+		return nil, err
+	}
+	conf, err := decodeMainConfig(v)
+	if err != nil {
+		return nil, err
+	}
+	if paths.Overlay != "" && !sameSettingsPath(DashboardOverlayPath(conf), paths.Overlay) {
+		return nil, ErrSettingsPathsChanged
+	}
+	if overlay != nil {
+		v := viper.New()
+		v.SetConfigType("yaml")
+		if err := v.ReadConfig(bytes.NewReader(overlay)); err != nil {
+			return nil, err
+		}
+		if err := mergeDashboardOverlay(conf, v); err != nil {
+			return nil, err
+		}
+	}
+	if paths.Overlay != "" && !sameSettingsPath(conf.GetDashboardSecretsPath(), paths.Secrets) {
+		return nil, ErrSettingsPathsChanged
+	}
+	if paths.Secrets != "" {
+		applyDashboardSecretsAt(conf, paths.Secrets)
+	}
+	return conf, nil
+}
+
+func decodeMainConfig(v *viper.Viper) (*Config, error) {
+	v.SetEnvPrefix("APP")
+	v.AutomaticEnv()
+	_ = v.BindEnv("baidu.api_key", "BAIDU_SK")
+	_ = v.BindEnv("tavily.api_key", "TAVILY_SK")
+	_ = v.BindEnv("exa.api_key", "EXA_API_KEY")
+	_ = v.BindEnv("anysearch.api_key", "ANYSEARCH_API_KEY")
+	_ = v.BindEnv("doubao.api_key", "DOUBAO_SEARCH_API_KEY")
+	_ = v.BindEnv("yuanbao.api_key", "TENCENTCLOUD_WSA_APIKEY")
+	_ = v.BindEnv("llm.base_url", "LLM_BASE_URL")
+	_ = v.BindEnv("llm.api_key", "LLM_API_KEY")
+	_ = v.BindEnv("pdf_parser.mineru_token", "MINERU_TOKEN")
+	_ = v.BindEnv("academic.unpaywall_email", "UNPAYWALL_EMAIL")
+	_ = v.BindEnv("academic.openalex_api_key", "OPENALEX_API_KEY")
+	_ = v.BindEnv("language", "WEBCRAWLER_LANGUAGE")
 	var conf Config
-	if err := viper.Unmarshal(&conf); err != nil {
+	if err := v.Unmarshal(&conf); err != nil {
 		return nil, fmt.Errorf("配置解析失败,%w", err)
 	}
 
@@ -1305,7 +1610,7 @@ func Load(configPath string) (*Config, error) {
 	}
 
 	// API 上游超时默认 30s；显式 0 = 不设超时（有挂起风险，文档已注明）
-	if !viper.IsSet("upstream_timeout_sec") {
+	if !v.IsSet("upstream_timeout_sec") {
 		conf.UpstreamTimeoutSec = 30
 	} else if conf.UpstreamTimeoutSec < 0 {
 		conf.UpstreamTimeoutSec = 30 // 负值视为无效，回退默认
@@ -1323,22 +1628,22 @@ func Load(configPath string) (*Config, error) {
 	conf.Language = i18n.Normalize(conf.Language)
 
 	// Bing 默认开启
-	if !viper.IsSet("bing.enabled") {
+	if !v.IsSet("bing.enabled") {
 		conf.Bing.Enabled = true
 	}
 	// DuckDuckGo 默认开启（需代理才能访问）
-	if !viper.IsSet("duckduckgo.enabled") {
+	if !v.IsSet("duckduckgo.enabled") {
 		conf.DuckDuckGo.Enabled = true
 	}
 	// 学术引擎默认开启
-	if !viper.IsSet("academic.enabled") {
+	if !v.IsSet("academic.enabled") {
 		conf.Academic.Enabled = true
 	}
-	if !viper.IsSet("academic.bing_fallback") {
+	if !v.IsSet("academic.bing_fallback") {
 		conf.Academic.BingFallback = true
 	}
 	// 学术搜索评分增强默认开启，阀值比通用搜索更宽松
-	if !viper.IsSet("academic.enhance") {
+	if !v.IsSet("academic.enhance") {
 		conf.Academic.Enhance = true
 	}
 	if conf.Academic.Threshold <= 0 {
@@ -1364,11 +1669,11 @@ func Load(configPath string) (*Config, error) {
 	}
 
 	if conf.CleanFetch.MaxRetries <= 0 {
-		conf.CleanFetch.MaxRetries = 3
+		conf.CleanFetch.MaxRetries = 1
 	}
 
 	// MinerU 远程 PDF 精准解析默认开启（false 则远程 URL 一律不走 MinerU）
-	if !viper.IsSet("pdf_parser.mineru_remote_pdf") {
+	if !v.IsSet("pdf_parser.mineru_remote_pdf") {
 		conf.PDFParser.MinerURemotePDF = true
 	}
 
@@ -1391,56 +1696,52 @@ func Load(configPath string) (*Config, error) {
 	}
 
 	// 代理：标记用户显式禁用（enabled: false），跳过自动检测
-	if viper.IsSet("proxy.enabled") && !viper.GetBool("proxy.enabled") {
-		conf.Proxy.autoDisabled = true
+	if v.IsSet("proxy.enabled") {
+		conf.Proxy.SetEnabled(new(v.GetBool("proxy.enabled")))
 	}
 
 	// 百度 enable_ai_search 默认 true（不传 model 时走免费搜索，不产生 LLM 费用）
-	if !viper.IsSet("baidu.enable_ai_search") {
+	if !v.IsSet("baidu.enable_ai_search") {
 		conf.Baidu.EnableAISearch = true
 	}
 
 	// 豆包 Custom 版请求网页正文默认开启（API 快速路径：一次搜索即含正文）；
 	// 显式写 need_content: false 才退回摘要
-	if !viper.IsSet("doubao.need_content") {
+	if !v.IsSet("doubao.need_content") {
 		conf.Doubao.NeedContent = true
 	}
 
 	// SmartSearch 默认值
-	if !viper.IsSet("smartsearch.show_meta") {
+	if !v.IsSet("smartsearch.show_meta") {
 		conf.SmartSearch.ShowMeta = true // 默认显示引擎来源和 score
 	}
 	// fetch_top_n 默认 0：默认部署与旧版行为一致（不抓取正文）；
 	// 用户可设 1-5 让 agent 未传参时也默认获取正文，yaml 显式 0 即纯摘要模式
-	if !viper.IsSet("smartsearch.fetch_top_n") {
+	if !v.IsSet("smartsearch.fetch_top_n") {
 		conf.SmartSearch.FetchTopN = 0
 	}
 	if conf.SmartSearch.Enhance == nil {
 		enhance := true // 默认启用 Wigolo 本地评分增强
 		conf.SmartSearch.Enhance = &enhance
 	}
+	if conf.SmartSearch.PrimarySourceBoost == nil {
+		primarySourceBoost := true // 默认启用数据/统计意图的官方一手源加分
+		conf.SmartSearch.PrimarySourceBoost = &primarySourceBoost
+	}
 	if conf.SmartSearch.RelevanceThreshold <= 0 {
 		conf.SmartSearch.RelevanceThreshold = 0.05 // 默认相关性阀值
 	}
 	// MMR 多样性重排默认开启，λ=0.7
-	if !viper.IsSet("smartsearch.mmr.enabled") {
+	if !v.IsSet("smartsearch.mmr.enabled") {
 		conf.SmartSearch.MMR.Enabled = true
 	}
-	if !viper.IsSet("smartsearch.mmr.lambda") {
+	if !v.IsSet("smartsearch.mmr.lambda") {
 		conf.SmartSearch.MMR.Lambda = 0.7
-	}
-
-	// 用户显式声明过控制中心（主配置 dashboard: 块）则不再套用
-	// 「默认生成启用配置」的兜底，尊重用户选择（含显式关闭）。
-	if viper.IsSet("dashboard.enabled") {
-		dashboardExplicit = true
 	}
 
 	// 环境变量回填：精简 yaml 缺字段时（如未写 tavily.api_key），
 	// viper 的 BindEnv 不会为不存在的 key 生效，这里显式覆盖。
-	applyKnownEnv(&conf)
-	applyDashboardOverlay(&conf)
-	applyDashboardSecrets(&conf)
+	applyKnownEnv(&conf, v)
 	conf.MCPHub.NormalizeMCPHub()
 
 	return &conf, nil
@@ -1449,6 +1750,7 @@ func Load(configPath string) (*Config, error) {
 // Default 返回零配置可用的内存默认值（mode=engine，Bing/学术默认开启）。
 func Default() *Config {
 	enhance := true
+	primarySourceBoost := true
 	conf := &Config{
 		Port:               8338,
 		Host:               "127.0.0.1",
@@ -1470,7 +1772,7 @@ func Default() *Config {
 			MaxInlineLines: 100,
 			TimeoutSec:     30,
 			MaxFetchSizeMB: 10,
-			MaxRetries:     3,
+			MaxRetries:     1,
 		},
 		PDFParser: PDFParserConfig{
 			MinerURemotePDF: true,
@@ -1479,6 +1781,7 @@ func Default() *Config {
 			FetchTopN:          0,
 			ShowMeta:           true,
 			Enhance:            &enhance,
+			PrimarySourceBoost: &primarySourceBoost,
 			RelevanceThreshold: 0.05,
 			MMR: MMRConfig{
 				Enabled: true,
@@ -1486,7 +1789,7 @@ func Default() *Config {
 			},
 		},
 	}
-	applyKnownEnv(conf)
+	applyKnownEnv(conf, nil)
 	conf.MCPHub.NormalizeMCPHub()
 	return conf
 }
@@ -1503,7 +1806,9 @@ func LoadOrDefault(configPath string) (*Config, error) {
 	}
 	var notFound viper.ConfigFileNotFoundError
 	if errors.As(err, &notFound) {
-		return Default(), nil
+		conf := Default()
+		applyDashboardSecretsAt(conf, conf.GetDashboardSecretsPath())
+		return conf, nil
 	}
 	return nil, err
 }
@@ -1515,51 +1820,10 @@ func explicitConfigPath(configPath string) string {
 	return configPath
 }
 
-func applyKnownEnv(conf *Config) {
-	if v := os.Getenv("BAIDU_SK"); v != "" {
-		conf.Baidu.APIKey = v
-	}
-	if v := os.Getenv("TAVILY_SK"); v != "" {
-		conf.Tavily.APIKey = v
-	}
-	if v := os.Getenv("EXA_API_KEY"); v != "" {
-		conf.Exa.APIKey = v
-	}
-	if v := os.Getenv("ANYSEARCH_API_KEY"); v != "" {
-		conf.Anysearch.APIKey = v
-	}
-	if v := os.Getenv("TENCENTCLOUD_WSA_APIKEY"); v != "" {
-		conf.Yuanbao.APIKey = v
-	}
-	for _, envName := range []string{"DOUBAO_SEARCH_API_KEY", "ASK_ECHO_SEARCH_INFINITY_API_KEY"} {
-		if v := os.Getenv(envName); v != "" {
-			conf.Doubao.APIKey = v
-			break
-		}
-	}
-	if v := os.Getenv("GITHUB_TOKEN"); v != "" {
-		conf.GitHub.APIKey = v
-	}
+func applyKnownEnv(conf *Config, v *viper.Viper) {
+	applyCredentialEnv(conf, v)
 	if v := os.Getenv("LLM_BASE_URL"); v != "" {
 		conf.LLM.BaseURL = v
-	}
-	if v := os.Getenv("LLM_API_KEY"); v != "" {
-		conf.LLM.APIKey = v
-	}
-	if v := os.Getenv("MINERU_TOKEN"); v != "" {
-		conf.PDFParser.MinerUToken = v
-	}
-	if v := os.Getenv("SEMANTIC_SCHOLAR_API_KEY"); v != "" {
-		conf.Academic.SemanticScholarAPIKey = v
-	}
-	if v := os.Getenv("OPENALEX_API_KEY"); v != "" {
-		conf.Academic.OpenAlexAPIKey = v
-	}
-	if v := os.Getenv("UNPAYWALL_EMAIL"); v != "" {
-		conf.Academic.UnpaywallEmail = v
-	}
-	if v := os.Getenv("WEBSEARCH_TOKEN"); v != "" {
-		conf.AuthToken = v
 	}
 }
 
@@ -1642,8 +1906,6 @@ func parseAllowedNetworks(entries []string) ([]*net.IPNet, error) {
 	return out, nil
 }
 
-// applyDashboardSecrets loads an optional private overlay from the persistent
-// data volume. Values are intentionally kept out of config.yaml and logs.
 var dashboardOverlayFile string
 
 // GetDashboardOverlayFile 返回本次加载实际使用的控制中心独立配置文件路径；
@@ -1675,13 +1937,11 @@ func DashboardOverlayPath(conf *Config) string {
 //
 // 设计动机（迁移与回退）：
 //   - 升级：主 config.yaml 零改动，控制中心专属配置（管理员口令、访问网段、
-//     额度、品牌）全部住在这个文件，且完全在控制台设置页写路径之外——WebUI
-//     无法读取或修改它们，这是结构性保证而非白名单约定；
+//     额度、品牌）可以存放在这个文件。控制台只通过白名单编辑非安全运维项；
 //   - 回退：删除该文件并重启即回到基线；旧版本二进制不读取该文件，不受影响。
 //
 // 文件不存在时无操作；存在但解析失败时打警告并忽略，不拖垮主服务。
-func applyDashboardOverlay(conf *Config) {
-	path := DashboardOverlayPath(conf)
+func applyDashboardOverlay(conf *Config, path string) {
 	if _, err := os.Stat(path); err != nil {
 		return
 	}
@@ -1691,10 +1951,25 @@ func applyDashboardOverlay(conf *Config) {
 		fmt.Fprintf(os.Stderr, "warning: 控制中心配置 %s 无法解析，已忽略: %v\n", path, err)
 		return
 	}
-	var dash DashboardConfig
-	if err := v.UnmarshalKey("dashboard", &dash); err != nil {
+	if err := mergeDashboardOverlay(conf, v); err != nil {
 		fmt.Fprintf(os.Stderr, "warning: 控制中心配置 %s 结构异常，已忽略: %v\n", path, err)
 		return
+	}
+	dashboardOverlayFile = path
+	dashboardExplicit = true
+}
+
+func mergeDashboardOverlay(conf *Config, v *viper.Viper) error {
+	var dash DashboardConfig
+	if err := v.UnmarshalKey("dashboard", &dash); err != nil {
+		return err
+	}
+	conf.Dashboard.overlaySettings = make(map[string]struct{})
+	overrides := func(path string, present bool) bool {
+		if present {
+			conf.Dashboard.overlaySettings[path] = struct{}{}
+		}
+		return present
 	}
 	// Enabled 的零值与「未设置」无法从结构体区分，用 IsSet 判定显式配置。
 	if v.IsSet("dashboard.enabled") {
@@ -1703,10 +1978,10 @@ func applyDashboardOverlay(conf *Config) {
 	if dash.StoragePath != "" {
 		conf.Dashboard.StoragePath = dash.StoragePath
 	}
-	if dash.RetentionDays > 0 {
+	if overrides("dashboard.retention_days", dash.RetentionDays > 0) {
 		conf.Dashboard.RetentionDays = dash.RetentionDays
 	}
-	if v.IsSet("dashboard.client_projects") {
+	if overrides("dashboard.client_projects", v.IsSet("dashboard.client_projects")) {
 		conf.Dashboard.ClientProjects = dash.ClientProjects
 	}
 	if dash.SecretsPath != "" {
@@ -1733,87 +2008,47 @@ func applyDashboardOverlay(conf *Config) {
 	if dash.AdminPasswordSHA256 != "" {
 		conf.Dashboard.AdminPasswordSHA256 = dash.AdminPasswordSHA256
 	}
-	if dash.Suspension.BanTimeOnFail != "" {
+	if overrides("dashboard.suspension.ban_time_on_fail", dash.Suspension.BanTimeOnFail != "") {
 		conf.Dashboard.Suspension.BanTimeOnFail = dash.Suspension.BanTimeOnFail
 	}
-	if dash.Suspension.MaxBanTimeOnFail != "" {
+	if overrides("dashboard.suspension.max_ban_time_on_fail", dash.Suspension.MaxBanTimeOnFail != "") {
 		conf.Dashboard.Suspension.MaxBanTimeOnFail = dash.Suspension.MaxBanTimeOnFail
 	}
 	if len(dash.Suspension.SuspendedTimes) > 0 {
 		conf.Dashboard.Suspension.SuspendedTimes = dash.Suspension.SuspendedTimes
 	}
-	if dash.Quotas.Reset != "" {
+	if overrides("dashboard.quotas.reset", dash.Quotas.Reset != "") {
 		conf.Dashboard.Quotas.Reset = dash.Quotas.Reset
 	}
-	if dash.Quotas.ResetDay > 0 {
+	if overrides("dashboard.quotas.reset_day", dash.Quotas.ResetDay > 0) {
 		conf.Dashboard.Quotas.ResetDay = dash.Quotas.ResetDay
 	}
-	if len(dash.Quotas.Limits) > 0 {
+	if overrides("dashboard.quotas.limits", len(dash.Quotas.Limits) > 0) {
 		conf.Dashboard.Quotas.Limits = dash.Quotas.Limits
 	}
-	if dash.Brand.Title != "" {
+	if overrides("dashboard.quotas.enforce_providers", v.IsSet("dashboard.quotas.enforce_providers")) {
+		conf.Dashboard.Quotas.EnforceProviders = dash.Quotas.EnforceProviders
+	}
+	if overrides("dashboard.brand.title", dash.Brand.Title != "") {
 		conf.Dashboard.Brand.Title = dash.Brand.Title
 	}
 	if dash.Brand.Logo != "" {
 		conf.Dashboard.Brand.Logo = dash.Brand.Logo
 	}
-	if dash.Brand.Theme != "" {
+	if overrides("dashboard.brand.theme", dash.Brand.Theme != "") {
 		conf.Dashboard.Brand.Theme = dash.Brand.Theme
 	}
-	if dash.Brand.Accent != "" {
+	if overrides("dashboard.brand.accent", dash.Brand.Accent != "") {
 		conf.Dashboard.Brand.Accent = dash.Brand.Accent
 	}
 	if dash.Brand.Icon != "" {
 		conf.Dashboard.Brand.Icon = dash.Brand.Icon
 	}
 	// Footer 用指针区分「未设置」（保持默认显示）与显式 false
-	if dash.Brand.Footer != nil {
+	if overrides("dashboard.brand.footer", dash.Brand.Footer != nil) {
 		conf.Dashboard.Brand.Footer = dash.Brand.Footer
 	}
-	dashboardOverlayFile = path
-	dashboardExplicit = true
-}
-
-func applyDashboardSecrets(conf *Config) {
-	path := conf.GetDashboardSecretsPath()
-	b, err := os.ReadFile(path)
-	if err != nil {
-		return
-	}
-	var values map[string]string
-	if json.Unmarshal(b, &values) != nil {
-		return
-	}
-	if v := values["BAIDU_SK"]; v != "" {
-		conf.Baidu.APIKey = v
-		conf.Baidu.SKList = nil
-	}
-	if v := values["TAVILY_SK"]; v != "" {
-		conf.Tavily.APIKey = v
-		conf.Tavily.SKList = nil
-	}
-	if v := values["EXA_API_KEY"]; v != "" {
-		conf.Exa.APIKey = v
-		conf.Exa.SKList = nil
-	}
-	if v := values["ANYSEARCH_API_KEY"]; v != "" {
-		conf.Anysearch.APIKey = v
-		conf.Anysearch.SKList = nil
-	}
-	if v := values["DOUBAO_SEARCH_API_KEY"]; v != "" {
-		conf.Doubao.APIKey = v
-		conf.Doubao.SKList = nil
-	}
-	if v := values["TENCENTCLOUD_WSA_APIKEY"]; v != "" {
-		conf.Yuanbao.APIKey = v
-		conf.Yuanbao.SKList = nil
-	}
-	if v := values["JINA_API_KEY"]; v != "" {
-		conf.Jina.APIKey = v
-	}
-	if v := values["MINERU_TOKEN"]; v != "" {
-		conf.PDFParser.MinerUToken = v
-	}
+	return nil
 }
 
 // ExeBaseDir 返回可执行文件所在目录，获取失败时回退配置目录。

@@ -13,8 +13,10 @@ import (
 	"time"
 
 	"websearch/pkg/config"
+	"websearch/pkg/errcode"
 	fetchcontent "websearch/pkg/fetch"
 	"websearch/pkg/fetch/mineru"
+	"websearch/pkg/fetch/pdfium"
 	"websearch/pkg/i18n"
 	"websearch/pkg/log"
 
@@ -60,6 +62,12 @@ type mineruParser interface {
 	ResumeLocalArchive(ctx context.Context, taskRef string) (*mineru.LocalResult, error)
 }
 
+// pdfiumParser 抽象可选的 PDFium 动态库后端，便于测试注入替身。
+type pdfiumParser interface {
+	Extract(ctx context.Context, filePath string, pages []int, maxPages int) (*pdfium.Result, error)
+	Path() string
+}
+
 // Fetcher 封装 go-webfetch Engine。
 type Fetcher struct {
 	engine           fetchEngine
@@ -68,6 +76,8 @@ type Fetcher struct {
 	mineruRemotePDF  bool // 远程 PDF URL 是否走 MinerU 精准 API（配置 pdf_parser.mineru_remote_pdf）
 	mineruPageBatch  int
 	mineruPageBudget int
+	pdfiumBackend    pdfiumParser // 可选 PDFium 动态库（实验性）
+	pdfiumMode       string       // pdfium.ModeFallback / pdfium.ModePrimary
 
 	outputDir      string        // 大文本落盘目录（清理范围仅限此目录）
 	fileTTL        time.Duration // 落盘文件保留时长
@@ -85,23 +95,10 @@ const (
 	fileCleanupCheckInterval = 1 * time.Minute
 )
 
-// savedFileRe 匹配本程序落盘的文件名（buildFilename：日期_时间_标题slug_6位hash.md，
-// slug 由上游 slugify 生成、不含下划线）。清理只删除匹配该模式的过期文件，
-// 用户放在输出目录里的其它文件（任意 .md/.txt 等）一律不动。
-var savedFileRe = regexp.MustCompile(`^\d{8}_\d{6}_.+_[0-9a-f]{6}\.md$`)
-
 // NewFromConfig 根据配置创建 Fetcher。proxyURL 为代理地址，空字符串表示不使用代理（仍回退到环境变量）。
 func NewFromConfig(cfg config.CleanFetchConfig, pdfCfg config.PDFParserConfig, proxyURL string) (*Fetcher, error) {
-	outputDir := cfg.FileOutputDir
-	if outputDir == "" {
-		// 默认 exe 同目录的 fetchdata 子目录（配置未指定时）
-		outputDir = filepath.Join(config.ExeBaseDir(), "fetchdata")
-	}
-
-	fileTTL := time.Duration(cfg.FileTTL) * time.Hour
-	if fileTTL <= 0 {
-		fileTTL = 24 * time.Hour
-	}
+	outputDir := cfg.OutputDir()
+	fileTTL := cfg.OutputTTL()
 
 	maxInlineLines := cfg.MaxInlineLines
 	if maxInlineLines <= 0 {
@@ -141,6 +138,20 @@ func NewFromConfig(cfg config.CleanFetchConfig, pdfCfg config.PDFParserConfig, p
 		mineruPageBatch:  pdfCfg.GetMinerUPageBatchSize(),
 		mineruPageBudget: pdfCfg.GetMinerUPageBudget(),
 	}
+	if pdfCfg.PDFium.IsEnabled() {
+		backend := pdfium.New(pdfium.Config{
+			Path:          pdfCfg.PDFium.Path,
+			SearchDirs:    pdfium.SearchDirs(config.ExeBaseDir(), config.GetConfigDir()),
+			WarnIfMissing: pdfCfg.PDFium.Explicit(),
+		})
+		f.pdfiumBackend = backend
+		f.pdfiumMode = pdfCfg.PDFium.GetMode()
+		if pdfCfg.PDFium.Explicit() {
+			log.InfoT("log.fetch.webfetch.pdfium_enabled", "mode", f.pdfiumMode, "path", backend.Path())
+		} else if info, statErr := os.Stat(backend.Path()); statErr == nil && !info.IsDir() {
+			log.InfoT("log.fetch.webfetch.pdfium_enabled", "mode", f.pdfiumMode, "path", backend.Path())
+		}
+	}
 	f.startFileJanitor(fileTTL)
 
 	// 初始化 MinerU 客户端（有 Token 或开启 OCR 回退时）
@@ -169,6 +180,7 @@ func NewFromConfig(cfg config.CleanFetchConfig, pdfCfg config.PDFParserConfig, p
 
 // Fetch 抓取网页或解析 PDF（自动检测 file:// 路径）。
 func (f *Fetcher) Fetch(ctx context.Context, rawURL string) (result *Result, err error) {
+	webResult := false
 	defer func() {
 		if err != nil || result == nil {
 			return
@@ -195,9 +207,16 @@ func (f *Fetcher) Fetch(ctx context.Context, rawURL string) (result *Result, err
 			}
 		}
 		if status.Status != "available" {
-			err = fmt.Errorf("%s: %w", i18n.T("fetch.webfetch.empty_body_js"), &webfetch.EmptyContentError{URL: rawURL, Title: result.Title, CharCount: result.TotalChars})
+			err = fmt.Errorf("%w: %w", errcode.New(errcode.Challenge, i18n.T("fetch.webfetch.empty_body_js")), &webfetch.EmptyContentError{URL: rawURL, Title: result.Title, CharCount: result.TotalChars})
 			result = nil
 			return
+		}
+		if webResult && result.Mode == "inline" {
+			if quality := fetchcontent.AssessContent(result.Markdown); quality.LowQuality() {
+				err = lowQualityError(rawURL, quality)
+				result = nil
+				return
+			}
 		}
 		if result.Metadata == nil {
 			result.Metadata = map[string]any{}
@@ -230,8 +249,9 @@ func (f *Fetcher) Fetch(ctx context.Context, rawURL string) (result *Result, err
 
 	res, err := f.engine.Fetch(ctx, rawURL)
 	if err != nil {
-		return nil, fmt.Errorf("%s: %w", classifyError(err), err)
+		return nil, wrapClassified(err)
 	}
+	webResult = true
 	return &Result{
 		Title:       res.Title,
 		ContentType: res.ContentType,
@@ -244,6 +264,20 @@ func (f *Fetcher) Fetch(ctx context.Context, rawURL string) (result *Result, err
 		PageCount:   res.PageCount,
 		ParseEngine: "pdf-lib",
 	}, nil
+}
+
+// lowQualityError 把质量门控结果转成带错误码的错误链；Error 仍保留
+// LowQualityError 供 fetch_top_n 识别并选择“保留摘要”的提示。
+func lowQualityError(rawURL string, quality fetchcontent.ContentQuality) error {
+	kind := quality.Kind()
+	msg := kind.Message()
+	return fmt.Errorf("%w: %w", errcode.New(errcode.NoResult, msg),
+		&fetchcontent.LowQualityError{
+			Kind:          kind,
+			URL:           rawURL,
+			VisibleChars:  quality.VisibleChars,
+			LinkTextShare: quality.LinkTextShare,
+		})
 }
 
 // isPDFURL 判断远程 URL 是否指向 PDF 文件。
@@ -389,9 +423,9 @@ func (f *Fetcher) FetchPDFWithPages(ctx context.Context, rawURL string, pages []
 	}
 	if err != nil {
 		if mineruErr != nil {
-			return nil, fmt.Errorf("%s: %w; %s: %s: %w", i18n.T("fetch.webfetch.mineru_parse_failed"), mineruErr, i18n.T("fetch.webfetch.text_fallback_failed"), classifyError(err), err)
+			return nil, fmt.Errorf("%s: %w; %s: %w", i18n.T("fetch.webfetch.mineru_parse_failed"), mineruErr, i18n.T("fetch.webfetch.text_fallback_failed"), wrapClassified(err))
 		}
-		return nil, fmt.Errorf("%s: %w", classifyError(err), err)
+		return nil, wrapClassified(err)
 	}
 
 	out := &Result{
@@ -469,10 +503,41 @@ func (f *Fetcher) parseLocalPDFWithPages(ctx context.Context, localPath string, 
 		engineOpts = append(engineOpts, webfetch.WithPDFMaxPages(maxPages))
 	}
 
+	// 实验性 primary：先试 PDFium，失败后回到纯 Go 库与既有 guard/MinerU 链路。
+	if f.pdfiumPrimary() {
+		if result, pdfiumErr := f.parseWithPDFium(ctx, localPath, pages, maxPages); pdfiumErr == nil {
+			return result, nil
+		} else if ctx.Err() != nil {
+			return nil, ctx.Err()
+		} else if !errors.Is(pdfiumErr, pdfium.ErrUnavailable) {
+			log.InfoT("log.fetch.webfetch.pdfium_primary_failed", "err", pdfiumErr)
+		}
+	}
+
 	result, err := f.parsePDFFileOpts(ctx, localPath, engineOpts)
 	if err == nil {
 		result.Preamble = pdfPagesPreamble(result, pages, maxPages)
 		return result, nil
+	}
+
+	// 实验性 fallback：本地库失败后先试一次 PDFium，再走 guard/MinerU 分支。
+	if f.pdfiumFallback() && ctx.Err() == nil {
+		if result, pdfiumErr := f.parseWithPDFium(ctx, localPath, pages, maxPages); pdfiumErr == nil {
+			return result, nil
+		} else if ctx.Err() != nil {
+			return nil, ctx.Err()
+		} else if !errors.Is(pdfiumErr, pdfium.ErrUnavailable) {
+			log.InfoT("log.fetch.webfetch.pdfium_fallback_failed", "err", pdfiumErr)
+		}
+	}
+
+	if isPDFGuardFailure(err) {
+		if upgraded, upgradeErr := f.upgradeMalformedLocalPDF(ctx, localPath, pages, err); upgradeErr == nil {
+			return upgraded, nil
+		} else if upgraded != nil {
+			return upgraded, upgradeErr
+		}
+		return nil, err
 	}
 
 	if !needsOCRFallback(err) {
@@ -501,10 +566,58 @@ func (f *Fetcher) parseLocalPDFWithPages(ctx context.Context, localPath string, 
 	return nil, fmt.Errorf("%w%s: %w", err, i18n.T("fetch.webfetch.ocr_fallback_failed"), mineruErr)
 }
 
+func (f *Fetcher) pdfiumPrimary() bool {
+	return f.pdfiumBackend != nil && f.pdfiumMode == pdfium.ModePrimary
+}
+
+func (f *Fetcher) pdfiumFallback() bool {
+	return f.pdfiumBackend != nil && f.pdfiumMode == pdfium.ModeFallback
+}
+
+func (f *Fetcher) parseWithPDFium(ctx context.Context, localPath string, pages []int, maxPages int) (*Result, error) {
+	res, err := f.pdfiumBackend.Extract(ctx, localPath, pages, maxPages)
+	if err != nil {
+		return nil, err
+	}
+	result := &Result{
+		Title:       res.Title,
+		Mode:        "inline",
+		Markdown:    res.Markdown,
+		TotalLines:  res.TotalLines,
+		TotalChars:  res.TotalChars,
+		PageCount:   res.PageCount,
+		ParseEngine: "pdfium",
+		ParsedPages: len(res.Pages),
+	}
+	result.Preamble = pdfPagesPreamble(result, pages, maxPages)
+	return result, nil
+}
+
+// upgradeMalformedLocalPDF sends a parser abort (panic, timeout, heap budget)
+// through MinerU precise archival when a token is available.
+func (f *Fetcher) upgradeMalformedLocalPDF(ctx context.Context, localPath string, pages []int, cause error) (*Result, error) {
+	if !f.CanUseMinerULocalPDF() {
+		return nil, cause
+	}
+	log.InfoT("log.fetch.webfetch.local_pdf_malformed_escalating", "localPath", localPath, "err", cause)
+	local, err := f.mineru.ParseLocalArchive(ctx, localPath, "", pages, f.mineruPageBatch, f.mineruPageBudget)
+	if local == nil {
+		return nil, fmt.Errorf("%w; %s: %w", cause, i18n.T("fetch.webfetch.pdf_guard_mineru_failed"), err)
+	}
+	result, formatErr := localArchiveResult(local)
+	if result != nil {
+		result.Preamble = i18n.T("fetch.webfetch.pdf_guard_mineru_preamble", "Err", cause) + "\n" + result.Preamble
+	}
+	return result, errors.Join(err, formatErr)
+}
+
 // needsOCRFallback 判断本地解析失败是否因无文本层（扫描件等），适合 OCR 回退。
 func needsOCRFallback(err error) bool {
 	if err == nil {
 		return false
+	}
+	if errors.Is(err, pdfium.ErrNoText) {
+		return true
 	}
 	msg := err.Error()
 	return strings.Contains(msg, "no text extracted") ||
@@ -518,6 +631,10 @@ func (f *Fetcher) parsePDFFile(ctx context.Context, filePath string) (*Result, e
 
 // parsePDFFileOpts 解析本地 PDF 文件，opts 传递页选择/页上限给底层引擎。
 func (f *Fetcher) parsePDFFileOpts(ctx context.Context, filePath string, opts []webfetch.PDFOption) (*Result, error) {
+	return f.parsePDFFileGuarded(ctx, filePath, opts)
+}
+
+func (f *Fetcher) parsePDFFileDirect(ctx context.Context, filePath string, opts []webfetch.PDFOption) (*Result, error) {
 	res, err := f.engine.ParsePDFFile(ctx, filePath, opts...)
 	if err != nil {
 		return nil, fmt.Errorf("%s: %w", i18n.T("fetch.webfetch.pdf_parse_failed"), err)
@@ -634,7 +751,7 @@ func (f *Fetcher) startFileJanitor(ttl time.Duration) {
 }
 
 // CleanExpiredFiles 立即清理输出目录中超过 TTL 的落盘文件，返回清理数量。
-// 只删除文件名匹配本程序保存模式（savedFileRe）的 .md 文件；
+// 只删除文件名匹配本程序保存模式的 .md 文件；
 // 目录、子目录、其它名字或扩展名的文件一律不动，防止误伤。
 func (f *Fetcher) CleanExpiredFiles() (int, error) {
 	entries, err := os.ReadDir(f.outputDir)
@@ -647,7 +764,7 @@ func (f *Fetcher) CleanExpiredFiles() (int, error) {
 	deadline := time.Now().Add(-f.fileTTL)
 	count := 0
 	for _, entry := range entries {
-		if entry.IsDir() || !savedFileRe.MatchString(entry.Name()) {
+		if !entry.Type().IsRegular() || !fetchcontent.IsWebOutputName(entry.Name()) {
 			continue
 		}
 		info, err := entry.Info()
@@ -663,8 +780,9 @@ func (f *Fetcher) CleanExpiredFiles() (int, error) {
 	return count, nil
 }
 
-// classifyError 将 go-webfetch 的错误分类为面向用户的错误信息（按当前语言渲染）。
-func classifyError(err error) string {
+// classifyError 将 go-webfetch 的错误分类为面向用户的错误信息（按当前语言渲染）
+// 并给出稳定错误码；文案随语言变化，错误码保持不变。
+func classifyError(err error) (string, errcode.Code) {
 	var notFound *webfetch.NotFoundError
 	var waf *webfetch.WAFError
 	var empty *webfetch.EmptyContentError
@@ -673,16 +791,26 @@ func classifyError(err error) string {
 
 	switch {
 	case errors.As(err, &notFound):
-		return i18n.T("fetch.webfetch.err_page_not_found", "Status", notFound.StatusCode)
+		return i18n.T("fetch.webfetch.err_page_not_found", "Status", notFound.StatusCode), errcode.NoResult
 	case errors.As(err, &waf):
-		return i18n.T("fetch.webfetch.err_waf")
+		return i18n.T("fetch.webfetch.err_waf"), errcode.Challenge
 	case errors.As(err, &empty):
-		return i18n.T("fetch.webfetch.err_empty_maybe_antibot")
+		return i18n.T("fetch.webfetch.err_empty_maybe_antibot"), errcode.Challenge
 	case errors.As(err, &ssrf):
-		return i18n.T("fetch.webfetch.err_private_address")
+		return i18n.T("fetch.webfetch.err_private_address"), errcode.Blocked
 	case errors.As(err, &timeout):
-		return i18n.T("fetch.webfetch.err_timeout")
+		return i18n.T("fetch.webfetch.err_timeout"), errcode.Timeout
 	default:
-		return i18n.T("fetch.webfetch.err_fetch_failed", "Err", err)
+		return i18n.T("fetch.webfetch.err_fetch_failed", "Err", err), errcode.Unknown
 	}
+}
+
+// wrapClassified 在保留原有「本地化描述: 原始错误」文本的同时附上错误码。
+// Unknown 不附加错误码，留给调用方的关键词兜底。
+func wrapClassified(err error) error {
+	prefix, code := classifyError(err)
+	if code == "" || code == errcode.Unknown {
+		return fmt.Errorf("%s: %w", prefix, err)
+	}
+	return fmt.Errorf("%w: %w", errcode.New(code, prefix), err)
 }

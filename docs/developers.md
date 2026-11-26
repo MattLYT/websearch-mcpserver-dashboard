@@ -13,10 +13,12 @@ cmd/ ──► server/ ──► mcp/ ──► pkg/search（组合根）──�
                                         │                    ├──► provider / adapter / enhance
                                         │                    └──► core（类型契约，叶子）
                                         └──► pkg/academic ──► antirobot
-mcp/ ──► pkg/fetch/{webfetch,jina,mineru} ──► go-webfetch / MinerU
-mcp/ searxng/ ──► pkg/search（组合根）；pkg/cache  pkg/llm ──► 仅依赖 pkg/search/core（契约叶子）
+mcp/ ──► pkg/fetch/{webfetch,jina,mineru,pdfium} ──► go-webfetch / MinerU / PDFium(可选动态库)
+mcp/ ──► pkg/search（组合根）；pkg/cache  pkg/llm ──► 仅依赖 pkg/search/core（契约叶子）
 所有包 ──► pkg/config  pkg/log  pkg/client  pkg/proxy  pkg/antirobot  pkg/daemon
 ```
+
+`pkg/errcode` 是叶子包（只依赖标准库）：`core`、`telemetry`、`provider`、`webfetch`、`mcp` 共享同一套稳定错误码，判类不再依赖本地化文案。
 
 ## 2. 各包职责与关键接口
 
@@ -26,7 +28,6 @@ mcp/ searxng/ ──► pkg/search（组合根）；pkg/cache  pkg/llm ──►
 |----|------|--------------|
 | `cmd/` | 入口：配置加载、平台初始化（Windows 代理检测等） | `main` |
 | `server/` | HTTP 服务生命周期、路由、优雅关停 | `Run`、关机顺序引用 `mcp.GetWebFetch/GetCache` |
-| `searxng/` | SearXNG 兼容端点，复用同一套引擎组 | `mcp.GetSearchGroup()` |
 | `mcp/` | MCP 协议层：工具注册、schema、handler、缓存与摘要编排 | `server.go registerTools`、`tool.go`（参数/装配）、`tool_search.go`、`tool_academic.go`、`tool_cleanfetch.go`、`tool_pdf.go`、`tool_result.go`（正文引用/读取）、`tool_filesearch.go`、`tool_summarize.go`、`security.go`（SSRF/HEAD 预检 + 重定向逐跳复查）、`options.go` 按需装配（webfetch 支持 fetch_top_n 惰性初始化、everything 接入时惰性探测门控） |
 
 ### pkg/search — 搜索编排（分 7 个子包）
@@ -36,8 +37,8 @@ mcp/ searxng/ ──► pkg/search（组合根）；pkg/cache  pkg/llm ──►
 | `search`（根） | **组合根**：`SearchGroup` 装配 + 对外类型别名（外部一律用 `search.SearchResult` 等） | `NewFromConfig(conf) *SearchGroup`、`SearchGroup{Primary, Fallback, Academic}` |
 | `search/core` | 类型契约叶子层：所有子包共用，**禁止** import 其它 search 子包 | `SearchInf`、`SearchResult`、`SearchTimeRanger`、`ContextSearcher`/`ContextTimeRanger`/`ContextAcademicSearcher`、`DiagnosticsSearcher`/`ContextDiagnosticsSearcher`、`AcademicSearcher`、`ScoreBucket`、`FilterByScore/SortByScore`、`NormalizeURL`、`FormatMD` 系列结果格式化 |
 | `search/engine` | 底层网页引擎（HTTP 抓取 + 反检测参数），实现 `antirobot.Engine` | `baidu/bing/ddg/google` 各自的 `Engine` + `Opts` |
-| `search/provider` | API 供应商适配器（实现 `SearchInf`）+ Key 池 | `NewTavilySearch/NewExaSearchWithResults/NewAnysearchSearch/NewDoubaoSearch/NewYuanbaoSearch/NewBaiduAISearch/NewBaiduSeach`、`KeyPool`（单供应商 SK 轮转）、`KeyError` |
-| `search/provider/mcphub` | 托管 MCP 级联 hub（实现 `SearchInf` + `Fetch`） | `New`、presets（parallel/anysearch/exa/firecrawl）、MCP Streamable HTTP 客户端、`priority`/`round-robin`、搜索/抓取独立冷却、结果解析 |
+| `search/provider` | API 供应商适配器（实现 `SearchInf`）+ Key 池 | `NewTavilySearch/NewExaSearchWithResults/NewAnysearchSearch/NewDoubaoSearch/NewYuanbaoSearch/NewBaiduAISearch/NewBaiduSeach`、`KeyPool`（单供应商 SK 轮转；`Next`/`NextUsable`、`MarkInvalid`/`MarkInvalidFor`）、`KeyError`（带 `Kind` 分类：auth/rate_limit/transport/content）|
+| `search/provider/mcphub` | 托管 MCP 级联 hub（实现 `SearchInf` + `Fetch`） | `New`、presets（parallel/anysearch/exa/firecrawl）、MCP Streamable HTTP 客户端（透传入站 UA）、`priority`/`round-robin`、搜索/抓取独立冷却、结果解析 |
 | `search/adapter` | 把「非 API 供应商」适配成 `SearchInf` | `EngineSearchAdapter`（antirobot.Engine → SearchInf）、`BingSearchAdapter`、`BaiduWithFallback`、`AcademicAdapter`（学术 → SearchInf/AcademicSearcher） |
 | `search/apipool` | 跨供应商轮转策略（与 hybrid 同级实现） | `ApipoolSearchImpl`（round-robin/priority/weighted）、`ApipoolProvider` |
 | `search/hybrid` | 多引擎并发编排策略 | `HybridSearchImpl`（并发调用、请求 ctx 下传与 per-engine 软超时、去重合并、`EngineFilter` per-engine 过滤、失败诊断） |
@@ -52,14 +53,17 @@ mcp/ searxng/ ──► pkg/search（组合根）；pkg/cache  pkg/llm ──►
 | `pkg/fetch/webfetch` | 增强抓取（SSRF/DNS rebinding 防护 + PDF 解析分支 + 大文本落盘） | `Fetcher.Fetch`、`Fetcher.FetchPDFWithPages` |
 | `pkg/fetch/jina` | Jina Reader 备选抓取（需代理） | `Reader.Fetch` |
 | `pkg/fetch/mineru` | MinerU AI 增强 PDF 解析（OCR/表格/公式） | `Client.ParseURL/ParseFile` |
+| `pkg/fetch/pdfium` | 实验性 PDFium 动态库文本后端（purego 懒加载，进程内串行；整包在 `third_party/pdfium/<架构>/` 携带标准库，缺失/加载失败回退纯 Go） | `Parser.Extract`、`ResolvePath`、`SearchDirs`、`ErrUnavailable`、`ErrNoText` |
 | `pkg/llm` | LLM Client + 搜索结果摘要 | `Client.Chat/ChatStream`、`Summarizer.Summarize/SummarizeStream` |
-| `pkg/antirobot` | 反检测公共层（**跨层共享，保持顶层**） | `Engine`、`Searcher`、限流器、`TimeRange` |
-| `pkg/cache` | SQLite 缓存（6h 过期，key 含 intent/fetch_top_n） | `Cache.Lookup/Store/UpdateSummary` |
+| `pkg/antirobot` | 反检测公共层（**跨层共享，保持顶层**） | `Engine`、`ContextEngine`（可选 ctx 入口）、`Searcher`、限流器、`TimeRange`、`NextCooldownDuration`（冷却档位升级的唯一实现）、`ErrLocalRateLimit`（本端限流哨兵）、`LocalLimitSkipped`、`SleepCtx` |
+| `pkg/cache` | SQLite 缓存（6h 过期，key 含 intent/fetch_top_n） | `Cache.Lookup/Store/UpdateSummary`、`ErrStaleGeneration`（代次作废的写入哨兵） |
 | `pkg/client` | API 供应商共用 HTTP 客户端（超时/重试/代理） | `Client` |
 | `pkg/config` | 全部配置结构体 + Viper 加载 + 环境变量覆盖 | `Load`、各 XxxConfig |
 | `pkg/proxy` | 系统代理检测（注册表/WinHTTP，10s TTL）+ transport 池 | `DetectSystemProxy` |
 | `pkg/daemon` | 引用计数进程管理 | — |
 | `pkg/log` / `pkg/xml`(已并入 search/core) | 日志配置 / — | — |
+| `pkg/errcode` | 跨包稳定错误码（timeout / rate_limit / challenge / blocked / access_denied / parse / no_result / network / off_topic） | `CodeOf`、`New`、`Wrap`、`Message` |
+| `bench/quality` | 离线检索质量回放：固定中英 fixture，输出 P@8 / R@8 / MRR@8 并设回归门槛 | `go test ./bench/quality/` |
 
 ## 3. 「我要改 X」对照表
 
@@ -70,8 +74,10 @@ mcp/ searxng/ ──► pkg/search（组合根）；pkg/cache  pkg/llm ──►
 | 新增托管 MCP server / 调整级联顺序 | `pkg/search/provider/mcphub/hub.go` 的 presets 与 `config.MCPHubConfig.GetServers`；抓取顺序在 `mcp/tool_cleanfetch.go` 的 `fetchPageWithFallback` |
 | 调整搜索模式组合逻辑 / 兜底顺序 | `pkg/search/mode/factory.go`；模式开关在根包 `factory.go` 的 switch |
 | 改多引擎去重/合并/per-engine 过滤 | `pkg/search/hybrid/hybrid.go` |
-| 改 apipool 轮转策略、SK 失效标记 | `pkg/search/apipool/apipool.go`（Key 池原语在 `provider/keypool.go`） |
-| 改评分（RRF/Boost/阀值/MMR） | `pkg/search/enhance/`（web）与 `enhance/academic_enhance.go`（学术）；scoreBucket 结构在 `search/core` |
+| 改 apipool 轮转策略、SK 失效标记 | `pkg/search/apipool/apipool.go`（Key 池原语在 `provider/keypool.go`）；供应商 Key 池按 `mode.ProviderPools` 的命名字段传入 |
+| 改 `/metrics` 指标 | 进程内进程指标在 `server/metrics.go` 的 `renderProcessMetrics`；工具/供应商聚合来自 `pkg/telemetry/runtime.go` 的进程内计数器（`RuntimeSnapshot`），抓取不回读 SQLite |
+| 改评分（RRF/Boost/阀值/MMR） | `pkg/search/enhance/`（web）与 `enhance/academic_enhance.go`（学术）；scoreBucket 结构在 `search/core`；改完跑 `bench/quality` 看 P@8 / R@8 / MRR@8 |
+| 改失败判类 / 新增错误码 | 新码加在 `pkg/errcode`；`core.ClassifyFailure`、`telemetry.ClassifyErrorKind`、`mcp.isAntiBotFailure` 先读码，未知时回落中英关键词 |
 | 改结果输出格式（Markdown 样式） | `pkg/search/core/format_md.go`（所有引擎共用） |
 | 改某引擎限流/反检测参数 | `pkg/antirobot/` 层 + 引擎 Opts；**勿**在引擎包内重复实现限流 |
 | 学术源增删 / DOI 单篇 / OA 补全 | `pkg/academic/`；学术工具描述在 `mcp/server.go buildAcademicToolDescription` |
@@ -80,6 +86,7 @@ mcp/ searxng/ ──► pkg/search（组合根）；pkg/cache  pkg/llm ──►
 | 改 URL 安全校验 / 大小预检 | `mcp/security.go`（MCP 层预检）+ `pkg/fetch/webfetch`（库层 BlockPrivateIP，双重防护） |
 | 改抓取行为（UA/超时/落盘阈值） | `pkg/fetch/webfetch/webfetch.go`（底层库为 `github.com/daidaiJ/go-webfetch`） |
 | 改 PDF 页范围 / MinerU 策略 | 工具参数 `mcp/tool.go`（`pages`）+ `pkg/fetch/webfetch`（`FetchPDFWithPages`）+ 配置 `pdf_parser.max_pages` |
+| 改本地 PDF 文本后端 / PDFium 试一次 / 默认后端 | `pkg/fetch/pdfium/`（懒加载与抽取）+ `pkg/fetch/webfetch/webfetch.go` 的 `parseLocalPDFWithPages` + 配置 `pdf_parser.pdfium.{enabled,path,mode}` |
 | 改缓存语义（key/过期/命中类型） | `pkg/cache/` + `mcp/tool.go` 的 `webSearchCacheQuery` 等 |
 | 新增本地检索能力 / 改过滤策略 | `pkg/fetch/everything/`（HTTP 客户端 + ScopeQuery 白名单 + EnhanceItems 二次过滤）+ `mcp/tool_filesearch.go` + 配置 `everything.*` |
 | 用户问怎么启用/加固 Everything HTTP Server | `skills/everything-http-server/SKILL.md`（分版本流程 + 陷阱 + 验证 + 加固清单），agent 走 `/everything-http-server` |
@@ -98,7 +105,7 @@ mcp/server.go registerTools（按 LLM 开关注册 With/NoIntent 两套 schema�
         │                                / apipool.ApipoolSearchImpl（轮转）
         │                                / provider.*（单供应商）
         │          每个 provider/adapter ─► pkg/search/engine/* 或外部 API
-        │                                  ─► pkg/antirobot（限流/TLS/UA）
+        │                                  ─► pkg/antirobot（限流 / UA 轮换；TLS 指纹只在 webfetch）
         ├► postSearchFilter（单引擎模式的 score/maxsize 过滤，FilterByScore 来自 core）
         ├► enrichFetchedTopN ─► ensureWebFetch（未启用 cleanfetch/pdf_parser 时惰性初始化）
         │                      └► pkg/fetch/webfetch（fetch_top_n 抓正文，SSRF+HEAD 预检+字节上限）
@@ -138,7 +145,8 @@ mcp/tool.go PDFParserHandler
       ├► parsePagesSpec（pages 表达式校验："1-10"、"1,3,5-7"）
       ├► resolvePDFPath（本地路径/file:// 与远程 http(s) 分流；远程走 SSRF+HEAD 预检）
       └► pkg/fetch/webfetch Fetcher.FetchPDFWithPages（pages + pdf_parser.max_pages）
-            ├► 本地：go-webfetch ledongthuc 按页抽取（保留 CJK 清洗/结构启发式）
+            ├► 本地：go-webfetch ledongthuc 按页抽取（保留 CJK 清洗/结构启发式；对照评估见 docs/pdf-parser.md）
+            │        └► 可选 PDFium 动态库（pkg/fetch/pdfium，实验性）：整包在 third_party/pdfium/<架构>/ 携带标准库；fallback=本地库失败后试一次；primary=优先 PDFium；库缺失/加载失败自动回退，MinerU 与 guard 链路不变
             ├► 远程：MinerU 精准 API（先尝试 page_ranges；请求页码超出单任务上限（mineru_page_limit，默认 600）或原件页数／URL 被拒绝时，下载原件按 mineru_page_batch_size 分批 qpdf 裁切串行上传，累计受 mineru_page_budget 预算约束，逐批经 MCP progress notification 推送进度，返回完整 ZIP 地址）
             │        或 webfetch 管线按 Content-Type 分流 PDF 解析
             └► 截断时 Result.Preamble 说明总页数与用 pages 继续
@@ -217,7 +225,7 @@ CI 在 `test` job 内跑 10s 短窗口（种子语料始终随 `go test` 执行�
 |---|---|---|
 | 日志 | 进程默认（`i18n.Configure(conf.Language)`） | 启动时 |
 | MCP 工具描述与参数 Schema | 进程默认 | 工具注册时固化，改语言需重启 |
-| HTTP（控制中心、SearXNG 端点） | `Accept-Language` 协商 → 回退进程默认 | 每请求 |
+| HTTP（控制中心） | `Accept-Language` 协商 → 回退进程默认 | 每请求 |
 
 **目录**：`pkg/i18n/locales/<域>.<语言>.json`，扁平 JSON，key 是符号化稳定标识，值用 go-i18n 模板语法（`{{.Name}}` 占位符，`{"one": …, "other": …}` 复数形态）。加一门语言 = 加一组同域文件并把标签加进 `pkg/i18n/language.go` 的 `supported`；改文案只动 JSON，不动代码。
 

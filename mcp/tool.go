@@ -28,9 +28,16 @@ type projectParams struct {
 // 通过匿名嵌入组合：字段与 jsonschema 描述只在一处维护，SDK 会提升嵌入字段。
 type searchBaseParams struct {
 	projectParams
-	Query     string `json:"query" jsonschema:"mcp.param.search.query"`
-	TimeRange *int   `json:"time_range,omitempty" jsonschema:"mcp.param.search.time_range"`
-	FetchTopN *int   `json:"fetch_top_n,omitempty" jsonschema:"mcp.param.search.fetch_top_n"`
+	Query     string   `json:"query,omitempty" jsonschema:"mcp.param.search.query"`
+	Queries   []string `json:"queries,omitempty" jsonschema:"mcp.param.search.queries"`
+	Depth     string   `json:"depth,omitempty" jsonschema:"mcp.param.search.depth"`
+	Sources   []string `json:"sources,omitempty" jsonschema:"mcp.param.search.sources"`
+	MaxChars  *int     `json:"max_chars,omitempty" jsonschema:"mcp.param.search.max_chars"`
+	TimeRange *int     `json:"time_range,omitempty" jsonschema:"mcp.param.search.time_range"`
+	FetchTopN *int     `json:"fetch_top_n,omitempty" jsonschema:"mcp.param.search.fetch_top_n"`
+	// 域名过滤只作用于 web 来源；include 为空表示不设白名单，exclude 优先。
+	IncludeDomains []string `json:"include_domains,omitempty" jsonschema:"mcp.param.search.include_domains"`
+	ExcludeDomains []string `json:"exclude_domains,omitempty" jsonschema:"mcp.param.search.exclude_domains"`
 }
 
 type SearchParamsWithIntent struct {
@@ -85,7 +92,8 @@ var (
 	// （HTML 是 JS 渲染抓不到），与 GitHub 引擎共用 conf.GitHub 的 token 提额。
 	siteFetchGitHub *sitefetch.GitHubFetcher
 	// providerFetchers 供应商自带 fetch API 的远端抓取链（TinyFish/Keenable 等），
-	// 排在 mcphub 托管 MCP 之前：优先消耗供应商按 URL 计数的免费 fetch 额度。
+	// 排在 mcphub 托管 MCP 之后：托管 MCP 会渲染 JS 页面，供应商 fetch API 只做
+	// 纯 HTTP 抓取，先者的正文质量更高；托管 MCP 不可用/被限流时再级联到它们。
 	providerFetchers     []mcpHubFetcher
 	historyInst          *history.Store
 	academicSearcher     search.AcademicSearcher
@@ -118,7 +126,9 @@ var (
 func Init(conf config.Config, opts ...ServerOption) error {
 	publishTools(pendingTools())
 	for _, opt := range opts {
-		opt()
+		if err := opt(); err != nil {
+			return err
+		}
 	}
 
 	if searchapi == nil {
@@ -165,6 +175,45 @@ func recentAttemptChain(started time.Time, limit int) string {
 	return i18n.T("tool.chain.result_from", "Chain", strings.Join(attempted, "→"), "Winner", winner)
 }
 
+// webAttemptChain presents only evidence carrying the current search request ID.
+func webAttemptChain(ctx context.Context, limit int) string {
+	store, requestID := telemetry.Default(), telemetry.RequestID(ctx)
+	if store == nil || requestID == "" {
+		return ""
+	}
+	events, err := store.RequestEvents(requestID)
+	if err != nil {
+		return ""
+	}
+	var chain []string
+	winner := ""
+	seen := map[string]bool{}
+	for _, event := range events {
+		name := event.Provider
+		if name == "" {
+			continue
+		}
+		switch event.Kind {
+		case telemetry.QuotaSkipEvent:
+			name = i18n.T("tool.chain.skipped", "Provider", name)
+		case "provider":
+			if event.Success {
+				winner = name
+			}
+		default:
+			continue
+		}
+		if !seen[name] && len(chain) < limit {
+			seen[name] = true
+			chain = append(chain, name)
+		}
+	}
+	if len(chain) == 0 || winner == "" {
+		return strings.Join(chain, "→")
+	}
+	return i18n.T("tool.chain.result_from", "Chain", strings.Join(chain, "→"), "Winner", winner)
+}
+
 func withinCall(occurredAt string, started time.Time) bool {
 	if occurredAt == "" {
 		return true
@@ -176,13 +225,31 @@ func withinCall(occurredAt string, started time.Time) bool {
 	return !parsed.Before(started.Add(-2 * time.Second))
 }
 
-func GetCache() *cache.Cache {
-	return cacheInst
+// CloseRuntimeResources releases the MCP components after HTTP requests have drained.
+func CloseRuntimeResources() error {
+	webfetchMu.Lock()
+	fetcher := webfetchInst
+	webfetchInst, webfetchLazyCfg = nil, nil
+	webfetchMu.Unlock()
+
+	var err error
+	if fetcher != nil {
+		err = fetcher.Close()
+	}
+	if cacheInst != nil {
+		err = errors.Join(err, cacheInst.Close())
+		cacheInst = nil
+		cacheNamespace = ""
+	}
+	if historyInst != nil {
+		historyInst.Close()
+		historyInst = nil
+	}
+	return err
 }
 
-// GetSearchGroup 返回搜索引擎组（供 server 包与 SearXNG 共用同一套引擎）。
-func GetSearchGroup() *search.SearchGroup {
-	return searchGroup
+func GetCache() *cache.Cache {
+	return cacheInst
 }
 
 // GetWebFetch 返回 WebFetch 引擎实例（供 server 包关闭时清理）。

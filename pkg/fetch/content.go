@@ -23,6 +23,7 @@ func PageBodyStatus(markdown, title string) BodyStatus {
 // PageBodyStatusReader applies the same rule to saved text without loading the whole file.
 func PageBodyStatusReader(reader io.Reader, title string) (BodyStatus, error) {
 	buffered := bufio.NewReader(reader)
+	title = strings.TrimSpace(title)
 	seen := false
 	for {
 		line, err := buffered.ReadString('\n')
@@ -33,7 +34,7 @@ func PageBodyStatusReader(reader io.Reader, title string) (BodyStatus, error) {
 		if line != "" {
 			seen = true
 		}
-		heading := strings.HasPrefix(line, "# ") && (title == "" || strings.TrimSpace(strings.TrimPrefix(line, "# ")) == strings.TrimSpace(title))
+		heading := strings.HasPrefix(line, "# ") && (title == "" || strings.TrimSpace(strings.TrimPrefix(line, "# ")) == title)
 		if line != "" && !heading && !skipContentLink.MatchString(line) {
 			return BodyStatus{Status: "available", Reason: "extracted_body"}, nil
 		}

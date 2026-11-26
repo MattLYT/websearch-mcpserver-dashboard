@@ -27,7 +27,7 @@
 | 了解搜索模式、引擎、评分、工具参数细节 | [search.md](search.md) |
 | 理解架构、回退链、代理检测、嵌入 Go 模块 | [architecture.md](architecture.md) |
 | 了解为什么做这个项目、设计原则 | [design.md](design.md) |
-| 直接调 HTTP API（MCP / SearXNG / Admin） | [api.md](api.md) |
+| 直接调 HTTP API（MCP / Admin） | [api.md](api.md) |
 | 启用本机控制中心（dashboard） | [dashboard.md](dashboard.md) |
 | 参与开发、读懂代码结构 | [developers.md](developers.md) |
 
@@ -79,7 +79,7 @@
 ```bash
 curl http://127.0.0.1:8338/__admin/api/providers   # 每个来源的状态机与失败构成
 curl http://127.0.0.1:8338/__admin/api/metrics     # Prometheus 文本指标（控制台访问边界内）
-curl http://127.0.0.1:8338/metrics                 # 同上，标准抓取端点（无需控制台口令，需 dashboard.enabled）
+curl http://127.0.0.1:8338/metrics                 # 标准抓取端点（无需控制台口令，业务计数来自进程内聚合）
 ```
 
 **再动手**，常见诉求对应一个配置点：
@@ -93,6 +93,8 @@ curl http://127.0.0.1:8338/metrics                 # 同上，标准抓取端点
 | 要最新内容 | 工具参数 `time_range`（默认近 3 个月，`0` 不限） |
 | 直接拿到正文而不是 URL | 工具参数 `fetch_top_n: 1-5`（服务端默认 `smartsearch.fetch_top_n`） |
 | 学术结果太杂 | `academic.threshold`（默认 0.02，调高更严） |
+
+想系统调参而不是凭感觉：`bench/tuning` 提供基于开源项目 `dsh-web-search` 公开基准（MIT 回放集）的离线 sweep（`go run ./bench/tuning/cmd/searchbench`），逐参数输出 P@8 / R@8 / MRR@8、配对 bootstrap 95% 置信区间与逐 query 胜负；默认配置在 20 条公共 query 上最稳，优先只动 `mmr.lambda` 与 `relevance_threshold`。结论、局限与“用自己历史数据调优”的设计见 [search-quality.md](search-quality.md)。
 
 全部参数与默认值见 [configuration.md](configuration.md)；评分管线原理见 [search.md](search.md#相关性评分)。
 
@@ -108,7 +110,7 @@ curl http://127.0.0.1:8338/metrics                 # 同上，标准抓取端点
 | 搜索无结果或频繁限流 | 配置：`rate_limit` 或上游限流 | 默认 3/s、60/min；DDG / arXiv 引擎内置钳制，勿放宽，遇 429 会自动冷却避让 |
 | 端口被占用 | 环境 | `./websearch-mcpserver status` 看是否已在运行；`kill` 后重启 |
 | 结果过旧 | 缓存：SQLite 缓存 6h 过期 | 急用可删 `cache.storage_path` 文件后重启 |
-| Docker 容器立即退出 / 设置页 403 | 部署 | 确认挂载了 `config.yaml`；桥接网络下控制台只读（写操作要求来源为 loopback） |
+| Docker 容器立即退出 / 设置页 403 | 部署 | 确认挂载了 `config.yaml`；确认容器实际看到的来源是否在 `write_allowed_networks` 内，并核对管理员口令 |
 | `stop` 后进程仍在 | 正常：优雅退出最多等 10s | 仍在则 `kill` 强制结束 |
 
 **总原则**：先看控制中心「搜索源」页或 `curl /__admin/api/providers` 确认是哪个来源、哪类失败（限流 / 验证码 / 超时 / 解析），再对照上表处理——环境问题（拦截 / 端口 / 传输损坏）与使用错误（配置 / 参数）分开判断，先查表，别盲目重装。
@@ -118,6 +120,6 @@ curl http://127.0.0.1:8338/metrics                 # 同上，标准抓取端点
 - **默认只监听 `127.0.0.1`**；需要开放网卡（`host: 0.0.0.0`）时建议配置 `auth_token` 保护业务端点。
 - **搜索、评分、缓存全部在本地完成**：查询只发给搜索引擎本身，不经过任何第三方聚合服务。
 - **密钥永不回显**：dashboard 页面与接口不返回 Key 原值；遥测只存脱敏元数据（查询哈希 / 主题 / 关键词），完整查询与 URL 不落库。
-- **写操作有口令闸门**：控制中心的设置 / 重启等写操作仅限本机 + 管理员口令（只能配在 `dashboard.yaml`，WebUI 自身无法读取或修改）。
+- **本机运行态操作与管理操作分开授权**。操作来源默认仅 loopback，也可通过 `write_allowed_networks` 明确放行。清缓存、解除路由冷却、强刷额度和人工诊断等列举操作免密，浏览器跨站请求仍会拒绝。可能消耗额度的诊断须确认。设置、密钥、重启、备份恢复和额度重置或修正等管理操作继续验密。
 
 控制中心的全部配置项与边界说明见 [dashboard.md](dashboard.md)。

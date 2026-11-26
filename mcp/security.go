@@ -12,8 +12,10 @@ import (
 	"os"
 	"strconv"
 	"strings"
+	"sync"
 	"time"
 
+	"websearch/pkg/config"
 	"websearch/pkg/i18n"
 	"websearch/pkg/log"
 )
@@ -22,6 +24,9 @@ import (
 
 // 抓取类工具的 URL 安全预检（SSRF/DNS rebinding）与 HEAD 大小检查。
 // ── CleanFetch 安全预检 ──────────────────────────────────────────────────────
+
+// lookupHost 是 DNS 解析入口，测试可替换，避免 fuzz 对随机主机名做真实查询。
+var lookupHost = net.LookupHost
 
 // validateURLSecurity DNS rebinding 防护：解析域名并检查所有 IP 是否为内网地址。
 // 与 go-webfetch 的 BlockPrivateIP 形成双重防护（MCP 层预检 + 库层连接时检查）。
@@ -46,7 +51,7 @@ func validateURLSecurity(rawURL string) error {
 	}
 
 	// DNS 解析后检查 IP（防 DNS rebinding）
-	ips, err := net.LookupHost(host)
+	ips, err := lookupHost(host)
 	if err != nil {
 		// DNS 解析失败不阻断（可能是临时 DNS 问题，由后续 fetch 报具体错误）
 		log.InfoT("log.mcp.dns_resolution_failed_skipping_security_checks", "host", host, "err", err)
@@ -160,16 +165,24 @@ func (t pdfDownloadTransport) RoundTrip(req *http.Request) (*http.Response, erro
 					Config:    &tls.Config{ServerName: proxyURL.Hostname()},
 				}).DialContext
 			}
-			return transport.RoundTrip(pinned)
+			resp, err := transport.RoundTrip(pinned)
+			if resp != nil {
+				resp.Request = req // Keep the logical origin for redirects and parsing.
+			}
+			return resp, err
 		}
 	}
 	return transport.RoundTrip(req)
 }
 
 func pdfHTTPClient(timeout time.Duration) *http.Client {
+	return publicHTTPClient(timeout, webfetchLazyCfg)
+}
+
+func publicHTTPClient(timeout time.Duration, conf *config.Config) *http.Client {
 	transport := pdfDownloadTransport{}
-	if webfetchLazyCfg != nil {
-		endpoint := nativeFetchProxy(*webfetchLazyCfg)
+	if conf != nil {
+		endpoint := nativeFetchProxy(*conf)
 		if endpoint != "" {
 			transport.proxy = func(*http.Request) (*url.URL, error) {
 				u, err := url.Parse(endpoint)
@@ -178,7 +191,7 @@ func pdfHTTPClient(timeout time.Duration) *http.Client {
 				}
 				return u, nil
 			}
-		} else if webfetchLazyCfg.CleanFetch.UseSystemProxy {
+		} else if conf.CleanFetch.UseSystemProxy {
 			transport.proxy = http.ProxyFromEnvironment
 		}
 	}
@@ -258,6 +271,53 @@ func (e *unsafeRedirectError) Unwrap() error { return errUnsafeRedirect }
 // maxRedirectHops HEAD 预检允许跟随的重定向跳数上限。
 const maxRedirectHops = 5
 
+// headClientCache 缓存直连 HEAD 预检 client。HEAD 不是一次性下载：
+// 复用连接池可以避免每个 URL 都新建 TCP/TLS，同时保留逐跳 SSRF 校验。
+// 代理路径仍需逐请求 pinning，不进入此缓存。
+var headClientCache sync.Map // key -> *http.Client
+
+func headHTTPClient() *http.Client {
+	endpoint := ""
+	useSystemProxy := false
+	if webfetchLazyCfg != nil {
+		endpoint = nativeFetchProxy(*webfetchLazyCfg)
+		useSystemProxy = webfetchLazyCfg.CleanFetch.UseSystemProxy
+	}
+	if endpoint != "" || useSystemProxy {
+		// 代理路径需要把目标 IP 固定后交给代理，复用普通 transport 会退化成
+		// “目标主机名直连代理”。继续走 pdfHTTPClient 的 pinning 逻辑。
+		return pdfHTTPClient(5 * time.Second)
+	}
+	key := "direct"
+	if cached, ok := headClientCache.Load(key); ok {
+		return cached.(*http.Client)
+	}
+
+	transport := &http.Transport{
+		DialContext:           cropDialContext,
+		TLSHandshakeTimeout:   10 * time.Second,
+		ResponseHeaderTimeout: 5 * time.Second,
+		MaxIdleConns:          32,
+		MaxIdleConnsPerHost:   8,
+		IdleConnTimeout:       90 * time.Second,
+	}
+	client := &http.Client{
+		Timeout:   5 * time.Second,
+		Transport: transport,
+		CheckRedirect: func(req *http.Request, via []*http.Request) error {
+			if len(via) >= maxRedirectHops {
+				return errors.New(i18n.T("tool.security.redirect_hops_exceeded", "Max", maxRedirectHops))
+			}
+			if err := validateURLSecurity(req.URL.String()); err != nil {
+				return &unsafeRedirectError{cause: err}
+			}
+			return nil
+		},
+	}
+	actual, _ := headClientCache.LoadOrStore(key, client)
+	return actual.(*http.Client)
+}
+
 // headCheck HEAD 预检：检查 Content-Length 防止下载过大文件。
 // 重定向逐跳复跑 validateURLSecurity（F3）：公网 URL 302 到内网/云 metadata
 // 时原实现会跟随并把 HEAD 打到链路本地地址。
@@ -276,7 +336,7 @@ func headCheckWithLimit(ctx context.Context, rawURL string, maxSizeMB int) error
 	}
 	req.Header.Set("User-Agent", "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/131.0.0.0 Safari/537.36")
 
-	client := pdfHTTPClient(5 * time.Second)
+	client := headHTTPClient()
 	resp, err := client.Do(req)
 	if err != nil {
 		if errors.Is(err, errUnsafeRedirect) {

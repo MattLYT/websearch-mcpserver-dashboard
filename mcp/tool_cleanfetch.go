@@ -5,14 +5,17 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
+	"io"
 	"net/url"
+	"os"
 	"strings"
 	"sync"
 	"time"
 
-	"io"
-	"os"
+	"websearch/pkg/admission"
+	"websearch/pkg/antirobot"
 	"websearch/pkg/config"
+	"websearch/pkg/errcode"
 	fetchcontent "websearch/pkg/fetch"
 	"websearch/pkg/fetch/jina"
 	"websearch/pkg/fetch/sitefetch"
@@ -81,9 +84,7 @@ func cleanFetch(ctx context.Context, req *mcp.CallToolRequest, params *CleanFetc
 			return nil, nil, err
 		}
 		count = 1
-		result := textResult(string(body))
-		result.StructuredContent = page
-		return result, nil, nil
+		return textResult(string(body)), nil, nil
 	}
 	if params.Offset != nil || params.Limit != nil {
 		return nil, nil, errors.New(i18n.T("tool.cleanfetch.offset_requires_ref"))
@@ -152,16 +153,23 @@ func cleanFetch(ctx context.Context, req *mcp.CallToolRequest, params *CleanFetc
 	return result, nil, nil
 }
 
-// mergeFetchURLs 合并 url 与 urls：trim、去重、保持顺序。
+// mergeFetchURLs 合并 url 与 urls：trim、按 canonical URL 去重、保持顺序。
 func mergeFetchURLs(url string, urls []string) []string {
 	seen := make(map[string]bool, len(urls)+1)
 	out := make([]string, 0, len(urls)+1)
 	for _, u := range append([]string{url}, urls...) {
 		u = strings.TrimSpace(u)
-		if u == "" || seen[u] {
+		if u == "" {
 			continue
 		}
-		seen[u] = true
+		key := antirobot.NormalizeURL(u)
+		if key == "" {
+			key = u
+		}
+		if seen[key] {
+			continue
+		}
+		seen[key] = true
 		out = append(out, u)
 	}
 	return out
@@ -187,14 +195,25 @@ func fetchViaGithubAPI(ctx context.Context, rawURL string) (text string, matched
 	return text, true, err
 }
 
-// fetchCleanPage 抓取单个 URL：SSRF 预检后按 mcp_hub.fetch_mode
-// 选择远端抓取链（供应商 fetch API → MCP 托管抓取）与本地 webfetch/Jina 的
-// 顺序，任一层失败自动降级。
-func fetchCleanPage(ctx context.Context, rawURL string) (string, error) {
-	text, _, err := fetchCleanPageDelivery(ctx, rawURL, "")
-	return text, err
+// fetchViaSpecialist 覆盖 StackExchange / Wikipedia / arXiv 的正文入口：
+// 命中则走专用 API，失败与 GitHub 一样回落常规抓取链（Jina 仍可能拿到正文）。
+func fetchViaSpecialist(ctx context.Context, rawURL string) (text string, matched bool, err error) {
+	started := time.Now()
+	text, provider, matched, err := sitefetch.FetchSpecialist(ctx, rawURL)
+	if !matched {
+		return "", false, nil
+	}
+	telemetry.RecordEventContext(ctx, telemetry.Event{
+		Kind: "provider", Provider: provider, Query: rawURL,
+		Success: err == nil, Duration: time.Since(started), ResultCount: 1, Error: err,
+	})
+	if err != nil {
+		log.InfoT("log.mcp.site_specific_api_fetch_failed", "provider", provider, "err", err)
+	}
+	return text, true, err
 }
 
+// fetchCleanPageDelivery reserves one outbound slot for the URL and its fallbacks.
 func fetchCleanPageDelivery(ctx context.Context, rawURL, expectedPaper string) (text string, metadata map[string]any, err error) {
 	metadata = metadataForPaper("", expectedPaper, "")
 	metadata["source_url"] = rawURL
@@ -209,18 +228,28 @@ func fetchCleanPageDelivery(ctx context.Context, rawURL, expectedPaper string) (
 			metadata["error"] = err.Error()
 		}
 	}()
+	release, err := admission.Acquire(ctx)
+	if err != nil {
+		return "", metadata, fmt.Errorf("%s: %w", i18n.T("tool.limits.fetch_shed"), err)
+	}
+	defer release()
+
 	if err := validateURLSecurity(rawURL); err != nil {
 		return "", metadata, err
 	}
 	// 站点特判：HTML 抓不到的站点（github.com 为 JS 渲染）优先走官方 API，
 	// 不做 headCheck、不进远端/本地降级链；API 失败（限流/403/路径不接管）时
 	// 回落常规抓取链。
-	if text, matched, apiErr := fetchViaGithubAPI(ctx, rawURL); matched && apiErr == nil {
-		metadata["body"] = fetchcontent.PageBodyStatus(text, "")
-		for key, value := range metadataForPaper(text, expectedPaper, "") {
+	specialistText, matched, apiErr := fetchViaGithubAPI(ctx, rawURL)
+	if !matched || apiErr != nil {
+		specialistText, matched, apiErr = fetchViaSpecialist(ctx, rawURL)
+	}
+	if matched && apiErr == nil {
+		metadata["body"] = fetchcontent.PageBodyStatus(specialistText, "")
+		for key, value := range metadataForPaper(specialistText, expectedPaper, "") {
 			metadata[key] = value
 		}
-		return text, metadata, nil
+		return specialistText, metadata, nil
 	}
 	if err := headCheck(ctx, rawURL); err != nil {
 		return "", metadata, err
@@ -247,14 +276,19 @@ func fetchCleanPageDelivery(ctx context.Context, rawURL, expectedPaper string) (
 	return text, metadata, err
 }
 
-// remoteFetchChain 返回远端抓取链：供应商 fetch API（优先消耗按 URL
-// 计数的免费额度）→ mcphub 托管 MCP。均未启用时返回 nil，走本地。
+// remoteFetchChain 返回远端抓取链：mcphub 托管 MCP（服务端渲染，能拿到 JS 页面正文）
+// → 供应商 fetch API（纯 HTTP 抓取，速度快、按 URL 计免费额度）。
+//
+// 托管 MCP 排在前面是因为它会渲染：供应商 fetch API 对客户端渲染页面只返回应用外壳
+// （实测 TinyFish 对 open.spotify.com 返回 56 字符的 “Something went wrong” 空壳），
+// 而 tryRemote 取第一个非空结果就返回，排后面等于把渲染能力挡在门外。托管 MCP 不可用
+// 或被限流时，仍会级联到供应商 fetch API。均未启用时返回 nil，走本地。
 func remoteFetchChain() []mcpHubFetcher {
 	chain := make([]mcpHubFetcher, 0, len(providerFetchers)+1)
-	chain = append(chain, providerFetchers...)
 	if mcpHubFetchInst != nil {
 		chain = append(chain, mcpHubFetchInst)
 	}
+	chain = append(chain, providerFetchers...)
 	if len(chain) == 0 {
 		return nil
 	}
@@ -281,14 +315,21 @@ func fetchPageWithFallback(ctx context.Context, rawURL, mode string, remote []mc
 		var errs []error
 		for _, f := range remote {
 			text, err := f.Fetch(ctx, rawURL)
-			if err == nil && fetchcontent.HasPageBody(text, "") {
-				return text, nil
-			}
 			if ctx.Err() != nil {
 				return "", ctx.Err()
 			}
 			if err == nil {
-				err = fmt.Errorf("%s: %w", i18n.T("tool.cleanfetch.empty_result"), &fetchengine.EmptyContentError{URL: rawURL})
+				switch quality := fetchcontent.AssessContent(text); {
+				case !fetchcontent.HasPageBody(text, ""):
+					err = fmt.Errorf("%s: %w", i18n.T("tool.cleanfetch.empty_result"), &fetchengine.EmptyContentError{URL: rawURL})
+				case quality.LowQuality():
+					kind := quality.Kind()
+					err = fmt.Errorf("%s: %w", kind.Message(), &fetchcontent.LowQualityError{
+						Kind: kind, URL: rawURL, VisibleChars: quality.VisibleChars, LinkTextShare: quality.LinkTextShare,
+					})
+				default:
+					return text, nil
+				}
 			}
 			errs = append(errs, err)
 		}
@@ -303,7 +344,9 @@ func fetchPageWithFallback(ctx context.Context, rawURL, mode string, remote []mc
 		if ctx.Err() != nil {
 			return "", ctx.Err()
 		}
-		log.InfoT("log.mcp.remote_fetch_failed_degrading_to_local", "err", err)
+		if !admission.IsDiagnostic(ctx) {
+			log.InfoT("log.mcp.remote_fetch_failed_degrading_to_local", "err", err)
+		}
 		text, localErr := local(ctx, rawURL)
 		if localErr == nil {
 			return text, nil
@@ -317,7 +360,13 @@ func fetchPageWithFallback(ctx context.Context, rawURL, mode string, remote []mc
 		if ctx.Err() != nil {
 			return "", ctx.Err()
 		}
-		log.InfoT("log.mcp.local_fetch_failed_trying_the_remote", "localErr", localErr)
+		if admission.IsDiagnostic(ctx) {
+			if errcode.CodeOf(localErr) == errcode.Blocked {
+				return "", localErr
+			}
+		} else {
+			log.InfoT("log.mcp.local_fetch_failed_trying_the_remote", "localErr", localErr)
+		}
 		text, remoteErr := tryRemote()
 		if remoteErr == nil {
 			return text, nil

@@ -8,11 +8,13 @@
   - [二进制下载](#二进制下载)
   - [Docker](#docker)
   - [源码构建](#源码构建)
+  - [瘦虚机部署（2C2G 及以下）](#瘦虚机部署2c2g-及以下)
 - [注册 MCP 客户端](#注册-mcp-客户端)
   - [Claude Code](#claude-code)
   - [Qwen Code](#qwen-code)
   - [Cursor / 其他客户端](#cursor--其他客户端)
 - [stdio CLI 接入](#stdio-cli-接入)
+- [npm / dsh 插件分发](#npm--dsh-插件分发)
 - [Agent 快速部署](#agent-快速部署)
 - [运维](#运维)
   - [子命令](#子命令)
@@ -29,7 +31,57 @@
 
 ### 二进制下载
 
-从 [Release 页面](https://github.com/daidaiJ/websearch-mcpserver/releases) 下载，每个二进制旁附带对应 `.sha256` 校验文件。
+从 [Release 页面](https://github.com/daidaiJ/websearch-mcpserver/releases) 下载，每个产物旁附带对应 `.sha256` 校验文件。
+
+**整包（推荐）**：每个平台一个压缩包，解压即得两个二进制、样例配置、LICENSE、README、`skills/`（WebSearch Skill + Everything 接入指导）与可选的 PDFium 动态库，不必逐个下载：
+
+| 平台 | 整包 |
+|------|------|
+| Linux x86_64 | `websearch-mcpserver-linux-amd64.tar.gz` |
+| Windows x86_64 | `websearch-mcpserver-windows-amd64.zip` |
+| macOS Intel | `websearch-mcpserver-darwin-amd64.tar.gz` |
+| macOS Apple Silicon | `websearch-mcpserver-darwin-arm64.tar.gz` |
+
+包内结构（`<平台>` 形如 `windows-amd64`；Windows 下两个二进制带 `.exe`）：
+
+```
+websearch-mcpserver-<平台>/
+├── websearch-mcpserver[.exe]   # HTTP daemon（start 后监听 /mcp）
+├── websearch-mcp-cli[.exe]     # stdio CLI
+├── config.example.yaml
+├── dashboard.example.yaml
+├── LICENSE
+├── README.MD / README.EN.md
+├── skills/                     # websearch-mcp + everything-http-server
+└── third_party/
+    └── pdfium/
+        └── <架构>/             # 例：win-x64、linux-x64、mac-arm64
+            ├── pdfium.dll / libpdfium.so / libpdfium.dylib
+            ├── LICENSE
+            └── licenses/
+```
+
+解压后按[快速开始](../README.MD#快速开始)运行 `./websearch-mcpserver[.exe] start`；Skill 的安装见 [Skill / 应用项目归属](#skill--应用项目归属)。
+
+#### 可选 PDFium 本地文本后端
+
+整包按当前平台携带一份标准 PDFium 动态库，放在 `third_party/pdfium/<架构>/`。服务启动时不加载，首次解析本地 PDF 时按需打开；省略 `pdf_parser.pdfium.enabled` 时自动检测，库存在即启用 `fallback`，库缺失或加载失败自动回退纯 Go，默认行为不变。需要让所有本地 PDF 优先走 PDFium 时：
+
+```yaml
+pdf_parser:
+  pdfium:
+    mode: primary      # fallback（默认）| primary
+    # enabled: true    # 可选：强制启用；false 关闭；省略=自动检测
+```
+
+- 整包用户解压即可；GHCR 镜像、MCP Registry 的 `.mcpb` 与 npm 平台包也已内置同一份库，均无需运行下载脚本。`third_party/pdfium/fetch.sh` 只供发布 CI 和本地开发准备库文件使用。
+- 支持 Windows x86_64、Linux x86_64/ARM64、macOS Intel/Apple Silicon；动态库与主程序架构必须一致。解析结果头部出现 `PDF 解析器: pdfium` 表示本次实际使用；启动日志会打印已配置的库路径。
+- 相对 `path` 依次在可执行文件目录、其 `third_party/pdfium/<架构>/`、配置目录、其 `third_party/pdfium/<架构>/` 查找。手工替换库可放在可执行文件根目录，优先于整包副本。
+- 只下载裸二进制时整包目录不存在；可从 [pdfium-binaries](https://github.com/bblanchon/pdfium-binaries) 取对应构建放入上述目录，或直接使用整包。
+- PDFium 为 BSD-3-Clause，各分发形态都附 `LICENSE` 与 `licenses/`；主程序仍为纯 Go、无 CGO、MIT。
+- GHCR 镜像按架构放在 `/app/third_party/pdfium/linux-{x64,arm64}/`；npm 平台包在 `bin/third_party/pdfium/<架构>/`，`.mcpb` 在 `server/third_party/pdfium/<架构>/`。三者与整包同源，均为固定 `chromium/8152`（PDFium 159.0.8152.0）。
+
+**单文件下载**（只想拿一个二进制时）：
 
 **HTTP daemon**（`start` 后监听 `/mcp`）：
 
@@ -76,7 +128,7 @@ services:
       - "8338:8338"
 ```
 
-**端口**：镜像只暴露 8338（`EXPOSE 8338`），MCP（`/mcp`）、SearXNG（`/searxng/search`）与控制台（`/dashboard/`）共用这一个端口。v3.6.0 的控制中心**没有新增端口**，端口映射不用改。容器内用 `network_mode: host` 时注意主机 8338 未被占用。
+**端口**：镜像只暴露 8338（`EXPOSE 8338`），MCP（`/mcp`）与控制台（`/dashboard/`）共用这一个端口。v3.6.0 的控制中心**没有新增端口**，端口映射不用改。容器内用 `network_mode: host` 时注意主机 8338 未被占用。
 
 **卷映射**（`/app` 是镜像工作目录，配置里的相对路径都相对它解析）：
 
@@ -90,18 +142,12 @@ services:
 
 > 控制中心配置也可以放别处：用环境变量 `WEBSEARCH_DASHBOARD_CONFIG` 或 `dashboard.config_path` 指定路径（详见 [dashboard.md](dashboard.md)）。
 
-**控制台在 Docker 下的访问边界**：写操作（设置 / API Key / 重启 / 清缓存 / 额度）要求请求来源是容器内的 **loopback**，而桥接网络 + 端口发布时来源是 bridge 网关（如 `172.17.0.1`）——**默认 compose 部署下控制台只读**：页面、调用记录与指标都能看，设置类操作一律返回 403。
+**控制台在 Docker 下的访问边界**。端口经桥接网络发布时，容器可能把宿主请求识别为 bridge 网关。两份白名单默认都只允许容器内的 loopback。
 
-- 只读：从宿主机浏览器打开控制台，需把 bridge 网段加入放行白名单（默认 bridge 落在 `172.16.0.0/12` 内，自定义网络按实际网段填，尽量收窄）：
-
-  ```yaml
-  # dashboard.yaml
-  dashboard:
-    allowed_networks: ["172.16.0.0/12"]
-  ```
-
-- 要写操作（Linux 主机）：改用 `network_mode: host`，容器与主机共用网络栈，主机浏览器访问 `127.0.0.1:8338` 来源即为 loopback，此时 `ports` 映射会被忽略。
-- 不改网络也行：直接在宿主机改 `config.yaml` / `dashboard.yaml` 后重启容器——写操作只是便利，文件才是配置来源。
+- 保持回环端口映射。需要宿主只读访问时，在 `allowed_networks` 中加入服务端实际看到的宿主来源单地址，例如已实测的 IPv4 `/32`。需要执行操作时，再把同一地址加入 `write_allowed_networks`。
+- 列举的运行态维护和人工诊断免密，跨站浏览器请求仍被拒绝。可能消耗额度的诊断在执行前要求确认。保存或恢复设置、管理密钥、重启及额度重置或修正继续验密。
+- Linux 主机也可以使用 `network_mode: host`。宿主浏览器访问回环时，服务看到的来源为 loopback，`ports` 映射在此模式下被忽略。管理操作仍须管理员口令。
+- 也可直接修改宿主挂载的 `config.yaml` / `dashboard.yaml` 后重启容器。完整范围见 [控制中心安全模型](dashboard.md#安全模型)。
 
 本地构建：
 
@@ -122,11 +168,61 @@ go build -ldflags="-X main.version=v1.0.0" -o websearch-mcp-cli ./cmd/cli
 
 ---
 
+### 瘦虚机部署（2C2G 及以下）
+
+仓库根目录的 `config.slim.yaml` 面向 2C2G / 2C4G 轻量云主机：
+
+```bash
+cp config.slim.yaml config.yaml
+./websearch-mcpserver start
+```
+
+它保留 `smartsearch` / `academicsearch` / `cleanfetch` 的完整链路，只做三件事：把并发准入收紧到 2 个调用 / 8 个出站请求，开启搜索缓存，关掉需要代理的海外源与控制中心、历史库、PDF 解析等可选面。需要 PDF 或海外源时逐个改回 `true` 即可。
+
+#### 实测（腾讯云 Debian 13，2 vCPU / 1.9 GB，AMD EPYC 7K83）
+
+| 场景 | 耗时 | 进程 RSS |
+|---|---|---|
+| 常驻空闲 | — | 30.6 MB |
+| 单次 `smartsearch`（百度 + Bing） | 1.66 s | 峰值 36.5 MB |
+| `cleanfetch` 抓取 95 KB 页面 | 1.67 s | 峰值 46.6 MB |
+| 10 次串行搜索 | 12.2 s | 进程 CPU 合计 0.10 s |
+| 12 个并发搜索（`max_inflight: 2`） | 4 个成功、8 个在 1.5 s 预算后返回忙碌；总 2.7 s | 峰值 42.7 MB |
+| 12 个并发搜索（`max_inflight: 4`） | 3 个成功、9 个引擎空结果；总 1.4 s | 峰值 43.3 MB |
+| 相同查询缓存命中 | 1 ms | — |
+
+主机侧：服务常驻后已用内存从 471 MB 升到 525 MB，可用仍有 1.4 GB；进程常驻约占整机 2%。
+
+> 并发上限不是越大越好：4 个并发时同一出口对搜索引擎的瞬时请求翻倍，12 个请求里有 9 个只拿到空结果；2 个并发时 4 个成功、其余快速失败，结果质量更稳定。
+
+#### 内存归还
+
+`config.slim.yaml` 设置 `memory.mode: aggressive`：GOGC=40，空闲 10 s 且堆大于 4 MB 时调用 `debug.FreeOSMemory`。抓取 95 KB 页面后的实测：
+
+| 时间点 | `memory.mode: off` | `memory.mode: aggressive` |
+|---|---|---|
+| 抓取峰值 | 42.0 MB | 42.6 MB |
+| 空闲 5–10 s | 43.9 MB | 39.3 MB |
+| 空闲 20–35 s | 43.9 MB | 37.7 MB |
+
+绝对收益约 5–6 MB：2C2G 上它的价值主要在突发抓取后把内存还给系统，稳态空闲的下降很小；如果 CPU 是瓶颈（本机不是），保持 `off` 或 `balanced` 即可。
+
+`GET /metrics` 的 `websearch_memory_free_os_total` 记录回收次数（本次 3 次）。想更保守可用 `balanced`；完全沿用 Go 默认则保持 `off`。
+
+#### 观测
+
+- `websearch_admission_{capacity,inflight,queued,admitted_total,shed_total}{gate="ingress|outbound"}`
+- `websearch_memory_policy{mode=...}` 与 `websearch_memory_free_os_total`
+
+> 测量口径：单次运行、`mode: engine`（百度 + Bing，Bing 直连可用），每次运行前清空缓存，查询带唯一后缀；网络耗时随出口变化，RSS 为 `ps -o rss` 采样值。
+
+---
+
 ## 注册 MCP 客户端
 
 服务启动后（HTTP daemon 监听 `http://localhost:8338/mcp`），按客户端注册。以下同时给出 **Claude Code** 与 **Qwen Code** 两种配置方式。
 
-> **鉴权**：若配置了 `auth_token`（或环境变量 `WEBSEARCH_TOKEN`），客户端需携带 `Authorization: Bearer <token>` 头访问 `/mcp` 与 `/searxng/search`，否则返回 401。未配置 token 时无需任何头。
+> **鉴权**：若配置了 `auth_token`（或环境变量 `WEBSEARCH_TOKEN`），客户端需携带 `Authorization: Bearer <token>` 头访问 `/mcp`，否则返回 401。未配置 token 时无需任何头。
 
 ### Claude Code
 
@@ -269,6 +365,130 @@ qwen mcp add websearch /path/to/websearch-mcp-cli -c /path/to/config.yaml
 CLI 子命令：无参数 = stdio；`init` 写示例配置；`version` 显示版本。
 
 配置与 HTTP 共用同一 YAML；`port` 等差异见 [configuration.md#stdio-cli-配置说明](configuration.md#stdio-cli-配置说明)。
+
+---
+
+## npm / dsh 插件分发
+
+不想手动管二进制就用 npm：每个版本的 Release 产物就绪后，由单独的 `vX.Y.Z-npm` tag 发布一组 6 个包，版本与 base tag 同源（`v3.10.5-npm` → `3.10.5`）。四个平台二进制包按 `os` / `cpu` 由 `optionalDependencies` 自动挑选；**没有 postinstall / prepare 脚本**，不会触发 pnpm 10+ 的 `allowBuilds` 门禁，也不在安装时联网下载。
+
+| 包 | 用途 |
+|----|------|
+| `dsh-websearch-mcpserver` | DeepSeek Harness 的 config-only Cordis bundle（插件壳 + 启动 shim） |
+| `websearch-mcp-cli` | 通用 MCP 客户端用的 stdio CLI 包装包 |
+| `websearch-mcp-cli-<os>-<arch>` × 4 | 预编译 Go 二进制 + `.sha256` |
+
+### 安装
+
+**dsh（web profile）**：
+
+```bash
+dsh plugin --profile web add dsh-websearch-mcpserver
+dsh --profile web --dump-config       # 应出现 id: mcp-websearch 的行
+dsh web                               # web bundle 无 HMR，必须重启
+```
+
+默认镜像报 404 时指定官方源：`dsh plugin --profile web add dsh-websearch-mcpserver --registry=https://registry.npmjs.org`。工具名形如 `mcp__websearch__smartsearch` / `academicsearch` / `cleanfetch` / `pdf_parser` / `file_search`。卸载用 `dsh plugin --profile web remove dsh-websearch-mcpserver`。
+
+**其他 MCP 客户端**：
+
+```bash
+npm i -g websearch-mcp-cli
+```
+
+```json
+{
+  "mcpServers": {
+    "websearch": {
+      "command": "websearch-mcp-cli",
+      "env": { "WEBSEARCH_MCP_CONFIG": "/abs/path/to/config.yaml" }
+    }
+  }
+}
+```
+
+不用插件也能在 dsh 里达到同样效果：往 `.mcp.json` / `~/.dsh/mcp.json` 加上面这段 `mcpServers` 即可（工具名同样是 `mcp__websearch__*`）。
+
+### 个性化配置（重要，别跳过）
+
+零配置时 Go 二进制只跑内存默认值（`mode: engine`），**能搜但远非最佳体验**：零 Key 托管 MCP 级联、多供应商 Key 池、学术源权重、抓取回退、代理适配、语言与结果预算都不生效。
+
+请二选一：
+
+- **自己读**：[HUMAN_GUIDE.md](HUMAN_GUIDE.md) 的调优路线 → [configuration.md](configuration.md) 完整字段 → `config.example.yaml`。
+- **让 agent 代读**（推荐）：把下面这段发给 agent，让它按你的实际环境生成配置。npm 安装只带 Go 二进制，本机通常没有仓库源码，所以这段提示词自带仓库地址，从网页复制给任意 agent 都能用；若你本来就在仓库副本里，删掉取文档那句即可。
+
+```text
+我通过 npm 安装了 websearch-mcp-cli / dsh-websearch-mcpserver，要为它做个性化配置。
+项目仓库是 https://github.com/daidaiJ/websearch-mcpserver ，配置文档只在仓库里，
+我本机可能没有源码。请先确认当前目录是不是这个仓库的副本：是就直接读；
+否则 git clone --depth 1 https://github.com/daidaiJ/websearch-mcpserver 到临时目录，
+或直接读这三个 raw 文件：
+  https://raw.githubusercontent.com/daidaiJ/websearch-mcpserver/master/docs/AGENT_GUIDE.md
+  https://raw.githubusercontent.com/daidaiJ/websearch-mcpserver/master/docs/configuration.md
+  https://raw.githubusercontent.com/daidaiJ/websearch-mcpserver/master/config.example.yaml
+读完先问清我的操作系统、网络环境（是否需要代理）、有哪些可用的 API Key、
+主要用途（中文网页 / 学术论文 / 代码资料 / 深度调研），再生成一份 config.yaml：
+写到我本机的绝对路径（Windows 用 %USERPROFILE%\.config\websearch\config.yaml，
+其他用 ~/.config/websearch/config.yaml），只写必要的覆盖项，逐条解释为什么这样选，
+不要开启我不用的引擎，不要把密钥明文写进文件。
+最后告诉我 WEBSEARCH_MCP_CONFIG 该设成哪个绝对路径，以及怎么确认它已生效。
+```
+
+生成后启动 dsh 前导出（**绝对路径**）：
+
+```bash
+export WEBSEARCH_MCP_CONFIG=/abs/path/to/config.yaml
+dsh web
+```
+
+shim 会把它转成 `-c <path>`。Go 侧原生的 `WEBSEARCH_CONFIG` 也可用，但优先级高于 `-c`，两者同时设置时别写不一样的值；`WEBSEARCH_MCP_CONFIG` 指向不存在的文件会直接报错，不会静默回落默认值。
+
+优先调整：`mode`（零 Key `mcphub` / 有 Key `apipool` / 纯本地 `engine`）、`mcp_hub.preset` 与 `fallback_engines`、`sk_list` 多 Key 轮换、系统代理、`language`、`fetch_mode`、学术引擎开关、结果条数与超时预算、`cache`、`dashboard.enabled`。完整字段以 [configuration.md](configuration.md) 为准，别照抄别人的配置。
+
+### 平台矩阵与校验
+
+与 [Release 四平台](../.github/workflows/release.yml) 一致：`linux-amd64`、`windows-amd64`、`darwin-amd64`、`darwin-arm64`。`linux-arm64` 走 GHCR 镜像、`windows-arm64` 需手动下载 Release 二进制，再用 `WEBSEARCH_MCP_CLI_BINARY=/abs/path/to/websearch-mcp-cli` 指过去。
+
+每个平台包内 `bin/websearch-mcp-cli*.sha256` 的哈希与该 tag 的 GitHub Release 附带校验和一致：
+
+```bash
+cd $(npm root -g)/websearch-mcp-cli-linux-amd64/bin && sha256sum -c websearch-mcp-cli.sha256
+```
+
+### 非 web profile / 自定义 args
+
+`cordis.patch.yml` 的 shim 路径按 `$DSH_HOME/profiles/web/` 拼。装到别的 profile 时，启动前 `export DSH_PROFILE=<name>`；或在该 profile 自己的 `cordis.patch.yml` 覆盖整行（后应用层**整体替换** `config`，字段必须写全）：
+
+```yaml
+- insert:
+    - id: mcp-websearch
+      name: '@deepseek-ai/dsh-mcp-client'
+      config:
+        serverName: websearch
+        transport: stdio
+        command: !!js process.execPath
+        args:
+          - !!js ((process.env.DSH_HOME || ((process.env.USERPROFILE || process.env.HOME) + '/.dsh')) + '/profiles/my-profile/node_modules/dsh-websearch-mcpserver/bin/websearch-mcp-cli.cjs')
+          - '-c'
+          - '/abs/path/to/config.yaml'
+```
+
+### 权限与信任边界
+
+npm 壳只有启动 shim，不发网络请求、不写文件；实际 Go 二进制**会**发网络请求（搜索引擎 / 网页抓取 / 可选托管 MCP 上游）、**会**落 SQLite 缓存与日志，`file_search` **会**读本地目录索引。服务端自带 SSRF / DNS rebinding 防护、目录白名单与隐私默认（查询原文与密钥不落库）；启用 `file_search` 前请自行确认白名单。stdio 子进程日志写 stderr，不开端口、不需要 `auth_token`。
+
+### 排障
+
+| 现象 | 处理 |
+|------|------|
+| `dsh plugin add` 报 404 | 镜像未同步，加 `--registry=https://registry.npmjs.org` 重试 |
+| 装上了但工具不出现 | `dsh --profile web --dump-config` 查 `mcp-websearch` 行；没有说明 patch 没挂载，重启 `dsh web` |
+| `platform package ... is not installed` | 平台不在矩阵内或镜像缺包，用官方源重装；或设 `WEBSEARCH_MCP_CLI_BINARY` |
+| 搜索质量差 / 没有学术结果 | 多半是零配置只跑了 `mode: engine`，按上一节做个性化配置 |
+| `WEBSEARCH_MCP_CONFIG` 不生效 | 检查是否同时设了优先级更高的 `WEBSEARCH_CONFIG`，且路径为绝对路径 |
+
+维护者视角的包结构、发布顺序与本地 dry-run 见 [npm/README.md](../npm/README.md)。
 
 ---
 
@@ -459,7 +679,7 @@ launchctl list | grep websearch
 | 端口被占用 | `status` 查看是否已运行，或 `kill` 后重启 |
 | 缓存结果过旧 | 缓存 6h 自动过期，或删除 `cache.storage_path` 文件重启 |
 | Docker 容器立即退出 | 确认挂载了 `config.yaml`，检查日志输出 |
-| Docker 下控制台设置页 403 | 写操作要求来源为 loopback；桥接网络下控制台只读，见 [Docker](#docker) 小节 |
+| Docker 下控制台设置页 403 | 核对服务端看到的连接来源、两份白名单及管理员口令，见 [Docker](#docker) 小节 |
 | stop 后进程仍在 | 等待最多 10s；若仍在用 `kill` 强制结束 |
 | 搜索无结果或限流 | 检查 `rate_limit` 配置（默认 3/s, 60/min）；Google 等引擎代理不可用时自动跳过 |
 

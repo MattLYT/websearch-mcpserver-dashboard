@@ -16,13 +16,24 @@
 #   - injects the tag name as the binary version (-X main.version=<tag>)
 #   - release notes = the annotated tag message (read via GitHub API)
 #   - attaches every binary with its own .sha256 checksum
+#   - additionally packs one archive per platform (windows .zip, linux/darwin
+#     .tar.gz) holding both binaries, the config samples, LICENSE, both
+#     READMEs, the skills/ directory and the matching prebuilt PDFium library
+#     under third_party/pdfium/<arch>/; each archive gets its own .sha256.
+#     Bare binaries stay published for users who want a single file.
 #   - plain tags (v3.4.0) only build the Release here: no MCPB packaging
 #   - GHCR 镜像在独立工作流 docker.yml 中随普通 tag 推送，不与本流程互相阻塞
+#   - npm 包不在本工作流发布：vX.Y.Z-npm 后缀 tag 由 npm-plugin.yml 自己接
+#     （on.push.tags），下面的 on.push.tags 明确排除它。原因是 npm Trusted
+#     Publishing 校验「调用方工作流文件名」：若经本文件 workflow_call 复用，
+#     npm 看到的是 release.yml，与 npm 侧绑定的 npm-plugin.yml 不匹配。
 #   - a follow-up tag with the "-registry" suffix (e.g. v3.4.0-registry),
 #     pushed only after the base Release exists:
 #     downloads the base release binaries, packages them as .mcpb bundles
-#     (MCP Bundle, zip + manifest.json) via mcpb-tool-cli, creates its OWN
-#     GitHub Release (the "-registry" tag) holding ONLY the .mcpb bundles,
+#     (MCP Bundle, zip + manifest.json) via mcpb-tool-cli, appends the
+#     matching PDFium layout under server/third_party/pdfium/<arch>/ with
+#     refreshed checksums, creates its OWN GitHub Release (the "-registry"
+#     tag) holding ONLY the .mcpb bundles,
 #     and publishes the server to the official MCP Registry
 #     (registry.modelcontextprotocol.io) via OIDC.
 #     server.json download URLs point at the -registry release, so the base
@@ -34,6 +45,9 @@ on:
   push:
     tags:
       - 'v*'
+      # -npm tag 由 npm-plugin.yml 直接发布（Trusted Publishing 校验调用方
+      # 工作流文件名），本工作流不接，避免产生一个全 job 跳过的空 run。
+      - '!v*-npm'
 
 # 工作流级只读；写权限下放到需要的 job（release 创建 / registry 发布）
 permissions:
@@ -42,7 +56,9 @@ permissions:
 jobs:
   build:
     name: Build ${{ matrix.goos }}-${{ matrix.arch }}
-    if: ${{ !endsWith(github.ref_name, '-registry') }}
+    # -registry 发 MCP Registry、-npm 发 npm 包，两者都复用 base tag 的 Release
+    # 产物，不重新编译、不重建 Release。
+    if: ${{ !endsWith(github.ref_name, '-registry') && !endsWith(github.ref_name, '-npm') }}
     runs-on: ubuntu-latest
     strategy:
       fail-fast: false
@@ -105,7 +121,7 @@ jobs:
   release:
     name: Create release
     needs: build
-    if: ${{ !endsWith(github.ref_name, '-registry') }}
+    if: ${{ !endsWith(github.ref_name, '-registry') && !endsWith(github.ref_name, '-npm') }}
     runs-on: ubuntu-latest
     permissions:
       contents: write   # 创建 Release 并上传二进制与校验和
@@ -138,6 +154,71 @@ jobs:
           merge-multiple: true
           pattern: websearch-*
 
+      # 可选 PDFium 后端：固定版本 + SHA-256 校验，按架构落到 third_party/pdfium/。
+      # 每平台压缩包只带当前架构的一份，避免无谓放大产物。
+      - name: Fetch bundled PDFium libraries
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: bash third_party/pdfium/fetch.sh win-x64 linux-x64 mac-x64 mac-arm64
+
+      # 每平台整包：两个二进制 + 配置样例 + LICENSE + README + skills/ +
+      # 当前架构的 PDFium 动态库与许可文件。
+      # Windows 出 .zip（资源管理器可直接解压），linux/darwin 出 .tar.gz（gzip -9）。
+      # 打包在 workspace 根目录做（dist/ 里的裸二进制不带源码文件），
+      # 中间目录用 pkg/ 并落在 dist/ 之外，避免被下面的 dist/* 通配带进 Release。
+      - name: Package platform archives
+        run: |
+          set -euo pipefail
+          rm -rf pkg
+          mkdir -p pkg
+          for bin in dist/websearch-mcpserver-*; do
+            [ -f "$bin" ] || continue
+            case "$bin" in
+              *.sha256|*.zip|*.tar.gz) continue ;;
+            esac
+            osarch="${bin#dist/websearch-mcpserver-}"
+            ext=""
+            case "$osarch" in
+              *.exe) ext=".exe"; osarch="${osarch%.exe}" ;;
+            esac
+            os="${osarch%-*}"
+            cli="dist/websearch-mcp-cli-${osarch}${ext}"
+            if [ ! -f "$cli" ]; then
+              echo "::error::missing $cli next to $bin"
+              exit 1
+            fi
+            pdfium_arch=""
+            pdfium_lib=""
+            case "$osarch" in
+              windows-amd64) pdfium_arch="win-x64"; pdfium_lib="pdfium.dll" ;;
+              linux-amd64) pdfium_arch="linux-x64"; pdfium_lib="libpdfium.so" ;;
+              darwin-amd64) pdfium_arch="mac-x64"; pdfium_lib="libpdfium.dylib" ;;
+              darwin-arm64) pdfium_arch="mac-arm64"; pdfium_lib="libpdfium.dylib" ;;
+              *)
+                echo "::error::no bundled PDFium mapping for $osarch"
+                exit 1
+                ;;
+            esac
+            if [ ! -f "third_party/pdfium/${pdfium_arch}/${pdfium_lib}" ]; then
+              echo "::error::missing third_party/pdfium/${pdfium_arch}/${pdfium_lib}"
+              exit 1
+            fi
+            stage="pkg/websearch-mcpserver-${osarch}"
+            mkdir -p "$stage"
+            cp "$bin" "$cli" config.example.yaml config.slim.yaml dashboard.example.yaml LICENSE README.MD README.EN.md "$stage/"
+            cp -R skills "$stage/skills"
+            mkdir -p "$stage/third_party/pdfium"
+            cp -R "third_party/pdfium/${pdfium_arch}" "$stage/third_party/pdfium/"
+            if [ "$os" = "windows" ]; then
+              (cd pkg && zip -q -9 -r "../dist/websearch-mcpserver-${osarch}.zip" "websearch-mcpserver-${osarch}")
+            else
+              tar -cf - --sort=name --owner=0 --group=0 --numeric-owner -C pkg "websearch-mcpserver-${osarch}" \
+                | gzip -9 > "dist/websearch-mcpserver-${osarch}.tar.gz"
+            fi
+          done
+          rm -rf pkg
+          ls -l dist
+
       - name: Generate checksums
         run: |
           cd dist
@@ -163,6 +244,8 @@ jobs:
             --title "${{ github.ref_name }}" \
             --notes-file notes.md
 
+  # publish-npm 已移到 npm-plugin.yml：Trusted Publishing 校验调用方工作流
+  # 文件名，被本文件 workflow_call 复用会与 npm 侧绑定的 npm-plugin.yml 失配。
   publish-registry:
     name: Publish to MCP Registry
     # 发完普通 tag 后再单独打 "-registry" 后缀（如 v3.4.0-registry）。
@@ -185,6 +268,13 @@ jobs:
       - name: Install MCPB tool
         run: go install github.com/daidaiJ/mcpb-tool-cli@3cdeb94c257c12388fea255e3d0a0151a225e269
 
+      # 与 Release 整包 / GHCR 镜像 / npm 平台包共用同一脚本与固定 chromium/8152。
+      # MCPB 跟 Release 四平台：linux/windows amd64 + darwin amd64/arm64。
+      - name: Fetch bundled PDFium libraries
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: bash third_party/pdfium/fetch.sh linux-x64 win-x64 mac-x64 mac-arm64
+
       # MCPB 封包只发生在 -registry 流程：从 base release 拉服务端二进制，
       # 现场打包 .mcpb（base release 不承载 mcpb，两类产物分开）
       - name: Package MCPB bundles
@@ -198,6 +288,11 @@ jobs:
           gh release download "$BASE_TAG" \
             --pattern "websearch-mcpserver-*" --dir dist
 
+          # base Release 的 websearch-mcpserver-* 现在同时命中每平台整包与校验和，
+          # 但只有裸平台二进制参与 .mcpb 封包，其余先剔除。
+          find dist -maxdepth 1 -type f \
+            \( -name '*.zip' -o -name '*.tar.gz' -o -name '*.sha256' \) -delete
+
           # go install 产物在 GOPATH/bin（不在 runner PATH），且二进制名为 mcpb-tool-cli
           MCPB="$(go env GOPATH)/bin/mcpb-tool-cli"
           # MCP 跟 GitHub Release 四平台：linux/windows amd64 + darwin amd64/arm64。
@@ -207,6 +302,13 @@ jobs:
               ext=""; [ "$os" = "windows" ] && ext=".exe"
               bin="dist/websearch-mcpserver-$os-$arch$ext"
               [ -f "$bin" ] || continue
+              case "$os-$arch" in
+                linux-amd64) pdfium_arch=linux-x64; pdfium_lib=libpdfium.so ;;
+                windows-amd64) pdfium_arch=win-x64; pdfium_lib=pdfium.dll ;;
+                darwin-amd64) pdfium_arch=mac-x64; pdfium_lib=libpdfium.dylib ;;
+                darwin-arm64) pdfium_arch=mac-arm64; pdfium_lib=libpdfium.dylib ;;
+                *) echo "::error::no bundled PDFium mapping for $os-$arch"; exit 1 ;;
+              esac
               "$MCPB" pack \
                 --binary "$bin" \
                 --name websearch-mcpserver \
@@ -217,8 +319,23 @@ jobs:
                 --os "$os" \
                 --arch "$arch" \
                 --out mcpb-assets
+
+              # MCPB 的 entry_point 是 server/<binary>，运行时按可执行文件目录
+              # 找库，所以 PDFium 必须落在 server/third_party/pdfium/<arch>/。
+              # 追加文件后 .mcpb 内容已变，必须重算同名校验和，serverjson 读的是它。
+              bundle="mcpb-assets/websearch-mcpserver-$os-$arch.mcpb"
+              mkdir -p "mcpb-stage/server/third_party/pdfium"
+              rm -rf "mcpb-stage/server/third_party/pdfium/$pdfium_arch"
+              cp -R "third_party/pdfium/$pdfium_arch" "mcpb-stage/server/third_party/pdfium/"
+              (cd mcpb-stage && zip -q -9 -r "../$bundle" server/third_party)
+              rm -rf mcpb-stage/server
+              unzip -l "$bundle" | grep -q "server/third_party/pdfium/$pdfium_arch/$pdfium_lib" \
+                || { echo "::error::$bundle is missing server/third_party/pdfium/$pdfium_arch/$pdfium_lib"; exit 1; }
+              (cd mcpb-assets && sha256sum "$(basename "$bundle")" > "$(basename "$bundle").sha256")
             done
           done
+          (cd mcpb-assets && sha256sum -c ./*.mcpb.sha256)
+          rm -rf mcpb-stage
           ls -la mcpb-assets
 
       - name: Create registry release with MCPB bundles
@@ -264,7 +381,62 @@ jobs:
         run: ./mcp-publisher validate
 
       - name: Publish server to MCP Registry
-        run: ./mcp-publisher publish
+        # registry 的版本号不可复用：同版本二次 publish 必报 400 duplicate，
+        # 且不支持物理删除版本、也不支持更新已发布版本的元数据（fileSha256 等）。
+        # 因此「回收同版本号重发」场景下 publish 注定失败——这里不把它当失败处理：
+        #   - 命中 duplicate 时重新断言 active（回收重发前该版本可能被置过 deleted，
+        #     不恢复的话 registry 会停留在更老的版本上）；
+        #   - 同时把 registry 里存的 fileSha256 与本次 server.json 的逐条比对，
+        #     不一致就发 ::warning::（hash 换不掉，只有换版本号才能刷新）。
+        run: |
+          set -euo pipefail
+          TAG="${GITHUB_REF#refs/tags/}"
+          BASE_TAG="${TAG%-registry}"
+          VERSION="${BASE_TAG#v}"
+          SERVER="io.github.daidaiJ/websearch-mcpserver"
+
+          set +e
+          out=$(./mcp-publisher publish 2>&1)
+          rc=$?
+          set -e
+          echo "$out"
+
+          if [ $rc -eq 0 ]; then
+            exit 0
+          fi
+
+          if ! printf '%s' "$out" | grep -q "cannot publish duplicate version"; then
+            exit $rc
+          fi
+
+          echo "::notice::$SERVER@$VERSION already exists in the registry; treating the duplicate as a no-op and re-asserting active status"
+          # 版本已经是 active 时，registry 会拒绝「状态无变化」的变更请求
+          # （400 No changes to apply），这属于幂等成功，不能当作失败中断；
+          # 只有其它错误才让 job 失败。
+          set +e
+          status_out=$(./mcp-publisher status --status active "$SERVER" "$VERSION" 2>&1)
+          status_rc=$?
+          set -e
+          printf '%s\n' "$status_out"
+          if [ $status_rc -ne 0 ]; then
+            if printf '%s' "$status_out" | grep -q "No changes to apply"; then
+              echo "::notice::$SERVER@$VERSION is already active; no status change needed"
+            else
+              exit $status_rc
+            fi
+          fi
+
+          # 比对 registry 现存哈希与本次打包产物的哈希（只警告，不阻断）
+          reg=$(curl -s "https://registry.modelcontextprotocol.io/v0.1/servers/$(printf '%s' "$SERVER" | sed 's|/|%2F|')/versions/$VERSION")
+          local_hashes=$(jq -r '.packages[].fileSha256' server.json | sort)
+          reg_hashes=$(printf '%s' "$reg" | jq -r '.server.packages[].fileSha256' | sort)
+          if [ "$local_hashes" != "$reg_hashes" ]; then
+            echo "::warning::registry metadata for $VERSION still carries the fileSha256 of an earlier build; the downloadable .mcpb bundles have been rebuilt since. Hash verification will mismatch — publish a NEW version number to refresh it."
+            echo "--- local (this build) ---"; echo "$local_hashes"
+            echo "--- registry (stored) ---"; echo "$reg_hashes"
+          else
+            echo "registry fileSha256 matches this build"
+          fi
 
       - name: Verify registration
         run: |

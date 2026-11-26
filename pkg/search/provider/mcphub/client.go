@@ -8,12 +8,23 @@ import (
 	"strings"
 	"time"
 
+	"websearch/pkg/admission"
+	"websearch/pkg/client"
 	"websearch/pkg/i18n"
+	"websearch/pkg/redact"
+	"websearch/pkg/telemetry"
 
 	"github.com/modelcontextprotocol/go-sdk/mcp"
 )
 
-const userAgent = "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/131.0.0.0 Safari/537.36"
+// defaultUserAgent is used when the inbound MCP call has no usable User-Agent
+// (stdio, background work, or a malformed header).
+const defaultUserAgent = "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/131.0.0.0 Safari/537.36"
+
+// ErrEmptyResults 后端返回 200 但零结果/空正文的稳定哨兵（errors.Is 判定）。
+// 空结果按失败处理并参与冷却（B11），判定走哨兵而非错误文本关键词。
+// 自身文本不本地化；用户可见的描述用 provider.mcphub.empty_results 文案包裹。
+var ErrEmptyResults = errors.New("mcphub: empty results")
 
 // toolResult 一次 MCP tools/call 的结果：结构化内容优先，纯文本兜底。
 type toolResult struct {
@@ -27,14 +38,20 @@ type toolCaller interface {
 }
 
 // headerTransport 为每个请求加 User-Agent 与可选鉴权头。
+// userAgent 为空时回退到内置桌面 UA。
 type headerTransport struct {
-	base    http.RoundTripper
-	headers map[string]string
+	base      http.RoundTripper
+	headers   map[string]string
+	userAgent string
 }
 
 func (t *headerTransport) RoundTrip(req *http.Request) (*http.Response, error) {
 	clone := req.Clone(req.Context())
-	clone.Header.Set("User-Agent", userAgent)
+	ua := t.userAgent
+	if ua == "" {
+		ua = defaultUserAgent
+	}
+	clone.Header.Set("User-Agent", ua)
 	for k, v := range t.headers {
 		if v != "" {
 			clone.Header.Set(k, v)
@@ -57,10 +74,18 @@ func (c *mcpCaller) Call(ctx context.Context, s *server, tool string, args map[s
 	if key != "" && s.authHeader != "" {
 		headers[s.authHeader] = s.authPrefix + key
 	}
-	client := mcp.NewClient(&mcp.Implementation{Name: "websearch-mcphub", Version: "1.0"}, nil)
-	session, err := client.Connect(ctx, &mcp.StreamableClientTransport{
+	httpClient := &http.Client{Transport: &headerTransport{
+		base:      c.base,
+		headers:   headers,
+		userAgent: telemetry.ClientUserAgentFromContext(ctx),
+	}}
+	if admission.IsDiagnostic(ctx) {
+		httpClient = client.DiagnosticHTTPClient(httpClient)
+	}
+	mcpClient := mcp.NewClient(&mcp.Implementation{Name: "websearch-mcphub", Version: "1.0"}, nil)
+	session, err := mcpClient.Connect(ctx, &mcp.StreamableClientTransport{
 		Endpoint:             s.url,
-		HTTPClient:           &http.Client{Transport: &headerTransport{base: c.base, headers: headers}},
+		HTTPClient:           httpClient,
 		DisableStandaloneSSE: true,
 		MaxRetries:           -1,
 	}, nil)
@@ -95,7 +120,7 @@ func contentText(content []mcp.Content) string {
 }
 
 func truncateErr(s string) string {
-	s = strings.TrimSpace(s)
+	s = redact.Credentials(strings.TrimSpace(s))
 	if len(s) > 240 {
 		return s[:240] + "..."
 	}
@@ -110,12 +135,18 @@ func shouldCooldown(err error) bool {
 	if errors.Is(err, context.Canceled) {
 		return false
 	}
+	// 空结果（200 + 零结果）也算失败：语义上与其它失败同等待遇，持续被重试只会
+	// 浪费上游配额（B11）。
+	if errors.Is(err, ErrEmptyResults) {
+		return true
+	}
 	msg := strings.ToLower(err.Error())
 	for _, needle := range []string{
 		"timeout", "timed out", "deadline exceeded", "connection", "connect:", "no such host",
 		"eof", "tls", "429", "too many requests", "rate limit", "401", "403", "unauthorized",
 		"forbidden", "502", "503", "504", "server closed",
-		"keyless access is unavailable", "quota", "monthly limit", "monthly cap",
+		"402", "payment required", "insufficient", "keyless access is unavailable",
+		"quota", "monthly limit", "monthly cap",
 	} {
 		if strings.Contains(msg, needle) {
 			return true
@@ -132,4 +163,19 @@ func isAuthError(err error) bool {
 	return strings.Contains(msg, "401") || strings.Contains(msg, "403") ||
 		strings.Contains(msg, "unauthorized") || strings.Contains(msg, "forbidden") ||
 		strings.Contains(msg, "invalid api key")
+}
+
+// isQuotaError 识别配额耗尽类错误：换同 server 的下一个 Key 重试，
+// 并让该 Key 进入 30 分钟冷却。
+func isQuotaError(err error) bool {
+	if err == nil {
+		return false
+	}
+	msg := strings.ToLower(err.Error())
+	for _, needle := range []string{"402", "payment required", "quota", "insufficient", "monthly limit", "monthly cap"} {
+		if strings.Contains(msg, needle) {
+			return true
+		}
+	}
+	return false
 }

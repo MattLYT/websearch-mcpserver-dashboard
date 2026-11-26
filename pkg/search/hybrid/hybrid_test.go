@@ -1,6 +1,7 @@
 package hybrid
 
 import (
+	"context"
 	"websearch/pkg/search/core"
 
 	"bytes"
@@ -32,6 +33,38 @@ func (m *mockEngine) SearchRaw(query string) ([]core.SearchResult, error) {
 }
 func (m *mockEngine) MergeContent(query string, results []core.SearchResult) (string, error) {
 	return "", nil
+}
+
+// TestHybridPrimarySourceBoostToggle 验证配置开关经 HybridSearchImpl 传入评分流水线：
+// 开启时数据/统计意图的官方一手源得分高于关闭时。
+func TestHybridPrimarySourceBoostToggle(t *testing.T) {
+	const (
+		query    = "2024 中国 GDP 数据"
+		statsURL = "https://www.stats.gov.cn/sj/zxfb/"
+	)
+	engine := &mockEngine{name: "bing", results: []core.SearchResult{
+		{Title: "2024 年中国 GDP 数据", Url: statsURL, Content: "2024 年中国 GDP 数据 统计公报"},
+		{Title: "2024 GDP data overview", Url: "https://example.com/gdp", Content: "2024 GDP data overview"},
+	}}
+	statsScore := func(primarySourceBoost bool) float64 {
+		h := NewHybridSearch(engine)
+		h.SetEnhance(true, 0.0001)
+		h.SetPrimarySourceBoost(primarySourceBoost)
+		results, err := h.SearchRaw(query)
+		if err != nil {
+			t.Fatal(err)
+		}
+		for _, r := range results {
+			if r.Url == statsURL {
+				return r.Score
+			}
+		}
+		t.Fatalf("stats result missing from %v", results)
+		return 0
+	}
+	if on, off := statsScore(true), statsScore(false); on <= off {
+		t.Fatalf("primary-source boost should raise the official source score: enabled=%v disabled=%v", on, off)
+	}
 }
 
 // ── SortByScore ─────────────────────────────────────────────────────────────
@@ -405,9 +438,9 @@ func TestHybridSearch_AllFail_ErrorSummarizesEngines(t *testing.T) {
 // ── HybridSearchImpl.MergeContent ───────────────────────────────────────────
 
 func TestMergeContent_ShowMeta(t *testing.T) {
-	oldShowMeta := core.ShowMeta
-	core.ShowMeta = true
-	defer func() { core.ShowMeta = oldShowMeta }()
+	oldShowMeta := core.ShowMetaEnabled()
+	core.SetShowMeta(true)
+	defer func() { core.SetShowMeta(oldShowMeta) }()
 
 	hs := NewHybridSearch(&mockEngine{name: "a"})
 	results := []core.SearchResult{
@@ -426,9 +459,9 @@ func TestMergeContent_ShowMeta(t *testing.T) {
 }
 
 func TestMergeContent_HideMeta(t *testing.T) {
-	oldShowMeta := core.ShowMeta
-	core.ShowMeta = false
-	defer func() { core.ShowMeta = oldShowMeta }()
+	oldShowMeta := core.ShowMetaEnabled()
+	core.SetShowMeta(false)
+	defer func() { core.SetShowMeta(oldShowMeta) }()
 
 	hs := NewHybridSearch(&mockEngine{name: "a"})
 	results := []core.SearchResult{
@@ -549,5 +582,66 @@ func TestHybridSearch_MixedScoreNoScore(t *testing.T) {
 		if r.Engine == "tavily_api" && r.Score < 0.5 {
 			t.Errorf("tavily_api result with score %f should have been filtered", r.Score)
 		}
+	}
+}
+
+func TestHybridSearch_DomainFilterBeforePerEngineMaxSize(t *testing.T) {
+	e := &mockEngine{name: "a", results: []core.SearchResult{
+		{Title: "ads1", Url: "https://ads.example.com/1"},
+		{Title: "ads2", Url: "https://ads.example.com/2"},
+		{Title: "ads3", Url: "https://ads.example.com/3"},
+		{Title: "keep1", Url: "https://good.test/1"},
+		{Title: "keep2", Url: "https://good.test/2"},
+	}}
+	hs := NewHybridSearch(e)
+	hs.SetFilters(map[string]EngineFilter{"a": {MaxSize: 2}})
+
+	ctx := core.WithDomainFilter(context.Background(), core.DomainFilter{Exclude: []string{"ads.example.com"}})
+	results, diag, err := hs.SearchRawContextDiagnostics(ctx, "test")
+	if err != nil {
+		t.Fatalf("unexpected error: %v", err)
+	}
+	if len(results) != 2 || results[0].Title != "keep1" || results[1].Title != "keep2" {
+		t.Fatalf("domain filter must run before maxsize truncation: %+v", results)
+	}
+	if got := diag.FilterDrops[core.FilterDropDomain]; got != 3 {
+		t.Fatalf("domain drops = %d, want 3 (%+v)", got, diag.FilterDrops)
+	}
+}
+
+func TestHybridSearch_DomainIncludeKeepsRankedResults(t *testing.T) {
+	e := &mockEngine{name: "a", results: []core.SearchResult{
+		{Title: "other1", Url: "https://other.test/1"},
+		{Title: "other2", Url: "https://other.test/2"},
+		{Title: "keep", Url: "https://example.com/keep"},
+	}}
+	hs := NewHybridSearch(e)
+	hs.SetFilters(map[string]EngineFilter{"a": {MaxSize: 2}})
+
+	ctx := core.WithDomainFilter(context.Background(), core.DomainFilter{Include: []string{"example.com"}})
+	results, _, err := hs.SearchRawContextDiagnostics(ctx, "test")
+	if err != nil {
+		t.Fatalf("unexpected error: %v", err)
+	}
+	if len(results) != 1 || results[0].Title != "keep" {
+		t.Fatalf("include whitelist result must survive truncation: %+v", results)
+	}
+}
+
+func TestHybridSearch_DomainFilterEmptyIsExplainable(t *testing.T) {
+	e := &mockEngine{name: "a", results: []core.SearchResult{
+		{Title: "other", Url: "https://other.test/1"},
+	}}
+	hs := NewHybridSearch(e)
+	ctx := core.WithDomainFilter(context.Background(), core.DomainFilter{Include: []string{"example.com"}})
+	results, diag, err := hs.SearchRawContextDiagnostics(ctx, "test")
+	if err != nil {
+		t.Fatalf("a domain filter emptying the result set should not be an engine error: %v", err)
+	}
+	if len(results) != 0 {
+		t.Fatalf("expected no results, got %+v", results)
+	}
+	if got := diag.FilterDrops[core.FilterDropDomain]; got != 1 {
+		t.Fatalf("domain drops = %d, want 1 (%+v)", got, diag.FilterDrops)
 	}
 }

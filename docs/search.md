@@ -27,7 +27,7 @@
 
 | 模式 | 说明 | 需要 Key |
 |------|------|----------|
-| `engine` | 百度网页搜索 + Bing + 360（启用时）并发（代理可用时自动加入 DuckDuckGo / Wikipedia / Google News，启用时加入 Google；`github.enabled` 开启时加入 GitHub） | **无需** |
+| `engine` | 百度网页搜索 + Bing + 360 / 搜狗 / Mojeek（启用时）并发（代理可用时自动加入 DuckDuckGo / Wikipedia / Google News，启用时加入 Google；`github.enabled` 开启时加入 GitHub） | **无需** |
 | `baidu` | 百度千帆搜索（`enable_ai_search` 控制端点），失败自动回退百度网页搜索；无 SK 时直接用百度网页搜索 | `BAIDU_SK`（可选） |
 | `apipool` | API Key 池轮转：每次只调一个供应商，失败自动切换；支持 `round-robin` / `priority` / `weighted` 策略；网页引擎兜底 | 各 Key 可选 |
 | `tavily` | Tavily Search API（[获取 Key](https://app.tavily.com/home)） | `TAVILY_SK` |
@@ -35,7 +35,7 @@
 | `anysearch` | AnySearch API（[获取 Key](https://www.anysearch.com/console/api-keys)）；无 Key 时走匿名档（免鉴权，按出口 IP 限流） | `ANYSEARCH_API_KEY`（可选） |
 | `doubao` | 豆包联网搜索 Global / Custom（[获取 Key](https://console.volcengine.com/search-infinity/api-key)） | `DOUBAO_SEARCH_API_KEY` |
 | `yuanbao` | 腾讯云元宝搜索（API KEY 方式；[文档](https://cloud.tencent.com/document/product/1806/130615)） | `TENCENTCLOUD_WSA_APIKEY` |
-| `hybrid` | 全引擎混合（Anysearch + 百度智能搜索 + 百度网页搜索 + 360 + Wikipedia + Google News + GitHub(启用时) + Tavily + Exa + 豆包(有 Key 时) + 元宝(有 Key 时) + TinyFish(有 Key 时) + Keenable(有 Key 或显式开启时) + Bing + DuckDuckGo + Google） | 各 Key 可选 |
+| `hybrid` | 全引擎混合（Anysearch + 百度智能搜索 + 百度网页搜索 + 360 + 搜狗 + Mojeek + Wikipedia + Google News + GitHub(启用时) + Tavily + Exa + 豆包(有 Key 时) + 元宝(有 Key 时) + TinyFish(有 Key 时) + Keenable(有 Key 或显式开启时) + Bing + DuckDuckGo + Google） | 各 Key 可选 |
 | `mcphub` | 零 Key 托管 MCP 级联：parallel → anysearch → exa → firecrawl，失败冷却后切下一个；单 server 可选 Key | **无需**（可选 Key） |
 
 > 所有模式主引擎失败均自动回退。无 Key 时自动降级为 `engine`。`baidu`/`tavily`/`exa`/`anysearch`/`doubao`/`yuanbao` 均支持 `sk_list` 多 Key 轮询（同供应商重复 Key 自动去重），`sk_list` 为空时自动用 `api_key` 作为单元素列表。
@@ -46,7 +46,7 @@
 
 | 模式 | 参与引擎 |
 |------|----------|
-| `engine` | 百度网页搜索 + Bing + 360（若启用）+ Google（若启用）+ DuckDuckGo / Wikipedia / Google News（若代理可用）+ GitHub（若启用），并发 |
+| `engine` | 百度网页搜索 + Bing + 360（若启用）+ 搜狗（若启用）+ Mojeek（若启用）+ Google（若启用）+ DuckDuckGo / Wikipedia / Google News（若代理可用）+ GitHub（若启用），并发 |
 | `baidu` | 百度千帆（`enable_ai_search` 控制端点）→ 失败回退百度网页搜索 |
 | `tavily` | Tavily；无 Key 时回退 Bing |
 | `exa` | Exa；无 Key 时回退 Bing |
@@ -54,7 +54,7 @@
 | `doubao` | 豆包联网搜索 Global/Custom（`doubao.version`）；无 Key 时回退 Bing |
 | `yuanbao` | 腾讯云元宝搜索（API KEY 方式）；本地月上限达到后按不可用处理并回退 Bing |
 | `apipool` | 按配置顺序轮转 anysearch / baidu / tavily / exa（`doubao`/`yuanbao`/`tinyfish`/`keenable` 需显式写入 `apipool.engines`），网页引擎始终兜底 |
-| `hybrid` | Anysearch + 百度智能搜索 + 百度网页搜索 + 360 + Wikipedia + Google News + GitHub(启用时) + Tavily + Exa + 豆包(有 Key 时) + 元宝(有 Key 时) + TinyFish(有 Key 时) + Keenable(有 Key 或显式开启时) + Bing + Google + DuckDuckGo，并发 |
+| `hybrid` | Anysearch + 百度智能搜索 + 百度网页搜索 + 360 + 搜狗 + Mojeek + Wikipedia + Google News + GitHub(启用时) + Tavily + Exa + 豆包(有 Key 时) + 元宝(有 Key 时) + TinyFish(有 Key 时) + Keenable(有 Key 或显式开启时) + Bing + Google + DuckDuckGo，并发 |
 | `mcphub` | 按 `mcp_hub.servers` 顺序级联托管 MCP（默认 parallel → anysearch → exa → firecrawl），一次请求命中一个；失败冷却后切换，全部失败回退 Bing |
 
 ---
@@ -76,6 +76,8 @@
 | `yuanbao` | 腾讯云元宝搜索 API KEY 方式（内置本地黑名单过滤；回传 0~1 相关性分数） | ✅ | 否 |
 | `baidu_api` | 百度千帆搜索（`enable_ai_search` 控制端点） | ❌ | 否 |
 | `so360` | 360 搜索（HTML，中文第二索引；默认关闭，`so360.enabled` 开启） | ❌ | 否 |
+| `sogou` | 搜狗搜索（HTML，中文第三索引；默认关闭，`sogou.enabled` 开启；antispider 拦截作为该引擎失败透传） | ❌ | 否 |
+| `mojeek` | Mojeek（HTML，独立英文索引；默认关闭，`mojeek.enabled` 开启；altcha PoW 挑战自动求解） | ❌ | 否 |
 | `wikipedia` | Wikipedia MediaWiki API（参考型来源；默认关闭，`wikipedia.enabled` 开启，`lang` 选语言版本） | ❌ | 是（自动检测） |
 | `google_news` | Google News RSS（跳转链接回源发布方 URL，带结构化发布日期；默认关闭，`google_news.enabled` 开启，`edition` 选版本） | ❌ | 是（自动检测） |
 | `github` | GitHub REST API 仓库搜索（零 Key 匿名档 search 10/min；配 PAT 提额 30/min；带结构化创建日期与 ★/语言元信息；默认关闭，`github.enabled` 开启，`github.api_key`/`token_list` 配 PAT；API 失败或零结果自动回退 Bing `site:github.com` 检索） | 否（PAT 可选） | 否 |
@@ -108,10 +110,12 @@
 2. **词汇对齐** — 查询词与结果标题/内容的词级匹配
 3. **稀有词 / 短语连续匹配** — 稀有词和连续短语命中加权
 4. **域名品质惩罚** — 品牌 / 电商 / 词典站误匹配降权
-5. **共识 / 权威 / 时效加分** — 多引擎共识、权威站点、时效性
+5. **共识 / 权威 / 时效加分** — 多引擎共识、权威站点（数据/统计意图下额外偏向官方一手源，可用 `smartsearch.primary_source_boost: false` 关闭）、时效性
 6. **全局低分阈值过滤** — `final_score < relevance_threshold`（默认 0.05）的结果被丢弃，仅保留 Top-1（并保证最少 2 条）
 
-配置项：`smartsearch.enhance`（默认 true）、`smartsearch.relevance_threshold`（默认 0.05）。
+配置项：`smartsearch.enhance`（默认 true）、`smartsearch.primary_source_boost`（默认 true）、`smartsearch.relevance_threshold`（默认 0.05）。
+
+**调参与基准**：`bench/tuning` 受开源项目 [`dsh-web-search`](https://github.com/fangchenghao/dsh-web-search) 的公开基准启发，用其 MIT 回放集（20 条中英 query + 真实引擎快照）重放评分管线，逐项扫描 RRF K、Boost 倍率、阈值、MMR 与引擎权重，输出 P@8 / R@8 / MRR@8、配对 bootstrap 95% CI 与逐 query 胜负。实测默认配置最稳，唯一显著效果是关闭权威性加分会明显变差；完整结论、局限与用户自有历史数据调优设计见 [search-quality.md](search-quality.md)。
 
 ### MMR 多样性重排
 
@@ -122,7 +126,7 @@ smartsearch:
   mmr:
     enabled: true      # 总开关（默认 true）
     lambda: 0.7        # 相关性权重 [0,1]，越高越偏相关性，越低越偏多样性（默认 0.7）
-    target_count: 0    # MMR 后目标条数，0 = 不额外截断（由 max_size 统一截断）
+    target_count: 0    # MMR 后目标条数，0 = 跟随 max_size（默认 max_size 上限；max_size 不限时不额外截断）
 ```
 
 ### 学术搜索评分
@@ -152,7 +156,7 @@ smartsearch:
 
 **结果来源注记**：结果日期带 `date_source` 三态——`structured`（引擎 API 给出）/ `snippet`（摘要文本解析，弱）/ `undated`；学术结果同口径。响应头带 `retrieved_at`（检索时间，缓存命中时为原检索时间）与 `cache_age_seconds`（缓存年龄），并附固定 `usage_note`：snippet 日期仅用于定位来源，引用日期、金额、版本前请打开原页核对。
 
-**响应超限落盘**：渲染结果超 `smartsearch.inline_max_chars`（默认 32768，负数 = 禁用）时整体写入 `fetchdata/search-*.md`（惰性清理 7 天旧文件），响应保留溯源头、统计、每条候选的标题/URL/来源/最多 160 字符摘录、文件路径和 `result_ref`；完整正文用 `cleanfetch` 分段读取，失败清单保留在初始响应。实时与普通缓存命中路径共用，缓存命中生成新引用。已落盘的补抓结果通过结构化状态识别，不进入持久缓存；普通正文包含文件路径文案不影响缓存。网页键采用 `web:v3:`，旧网页缓存不复用、按原 TTL 清理；首次查询可能冷缓存，学术缓存不变。
+**响应超限落盘**：渲染结果超 `smartsearch.inline_max_chars`（默认 32768，负数 = 禁用）时，完整渲染写入 `fetchdata/search-*.md`（零丢失，惰性清理 7 天旧文件），响应内按排名保留正文——排名靠前的结果优先保留完整正文，尾部条目只留标题/URL/来源/摘录并标注“正文已省略”。响应同时给出统计、文件路径和 `result_ref`，完整正文可用 `cleanfetch` 分段读取，失败清单保留在初始响应。若固定骨架本身已超上限（例如结果没有正文），回退为整单预览。实时与普通缓存命中路径共用，缓存命中生成新引用。已落盘的补抓结果通过结构化状态识别，不进入持久缓存；普通正文包含文件路径文案不影响缓存。网页键采用 `web:v3:`，旧网页缓存不复用、按原 TTL 清理；首次查询可能冷缓存，学术缓存不变。
 
 **freshness 感知缓存 TTL**：smartsearch `time_range` ≤1 月 → 24h，其余默认 6h；学术 `time_range` 分桶 day → 1h / week → 6h（默认）/ month → 24h。时效敏感查询不再命中陈旧缓存。
 
@@ -164,7 +168,7 @@ smartsearch:
 
 **off-topic 校准回放**：`shadow` 模式下的守卫判定会以 `guard` 事件落入遥测库（只存模式、参照回声率与各引擎桶的「回声率/条数」，不含 URL 与原文）。`go run ./tools/guardreplay -db <dashboard.db>` 按 0.15/0.25/0.35/0.5 等候选阈值回放，输出「若 enforce 会丢弃哪些桶、影响多少查询」与样例，用于把阈值从初值校准到实测值；`-json` 输出机器可读结果。
 
-**Prometheus 观测**：`GET /metrics` 以标准文本格式暴露今日工具/供应商请求数、成功失败、缓存命中与延迟分桶（只读、脱敏，来自遥测库；需 `dashboard.enabled: true`）。详见 [docs/api.md](api.md#观测端点)。
+**Prometheus 观测**：`GET /metrics` 以标准文本格式暴露进程内指标（在飞请求、uptime、goroutine、堆分配），以及由进程内计数器聚合的工具/供应商请求数、成功失败、缓存命中与延迟分桶（只读、脱敏，抓取不回读遥测库）。详见 [docs/api.md](api.md#观测端点)。
 
 ---
 
@@ -186,7 +190,7 @@ smartsearch:
   mmr:                       # MMR 多样性重排（打散同主题高相似结果）
     enabled: true            # 总开关（默认 true）
     lambda: 0.7              # 相关性权重 [0,1]，越高越偏相关性，越低越偏多样性（默认 0.7）
-    target_count: 0          # MMR 后目标条数，0 = 不额外截断（由 max_size 统一截断）
+    target_count: 0          # MMR 后目标条数，0 = 跟随 max_size（默认 max_size 上限；max_size 不限时不额外截断）
   engines:
     tavily_api:        # Tavily API（回传 score，可设 min_score）
       min_score: 0.5   # 最低相关性分数阈值，0 = 不过滤
@@ -257,16 +261,18 @@ apipool:
 
 `mode: mcphub` 不要求 API Key：按 `mcp_hub.servers` 顺序调用托管 MCP server，单次请求命中一个；失败后该 server 进入冷却（默认 60s），自动级联到下一个。轮转池全部失败后按 `fallback_engines` 降级，最终由 `smartsearch` 回退 Bing（`bing.enabled=true` 时）。这是**路由/降级**，不会把多家结果合并后一起返回。
 
-| server | MCP 端点 | Keyless | 默认需代理 | 搜索 / 抓取工具 | Key 获取（可选） |
-|--------|----------|---------|-----------|-----------------|------------------|
-| `parallel` | `https://search.parallel.ai/mcp` | ✅ | ❌（直连实测可用） | `web_search` / `web_fetch` | https://platform.parallel.ai/ |
-| `anysearch` | `https://api.anysearch.com/mcp` | ✅（按出口 IP 限流） | ❌（国内直连友好） | `search` / `extract` | https://www.anysearch.com/console/api-keys |
-| `exa` | `https://mcp.exa.ai/mcp` | ✅（低限流） | ✅ | `web_search_exa` / `web_fetch_exa` | https://dashboard.exa.ai/api-keys |
-| `firecrawl` | `https://mcp.firecrawl.dev/v2/mcp` | ✅（按 IP 每日限额） | ✅ | `firecrawl_search` / `firecrawl_scrape` | https://www.firecrawl.dev/app/api-keys |
+调用上游时透传入站 MCP 请求的 `User-Agent`（agent 宿主的真实 UA）；stdio、后台任务或 UA 非法时回退内置桌面 UA。
 
-- **代理自适应伸缩**：`exa`、`firecrawl` 预设 `requires_proxy: true`，未检测到代理时自动跳过（保留在轮转表中，后续代理可用即恢复，无需重启）；`parallel`、`anysearch` 默认直连。每个 server 可用 `requires_proxy: true/false` 覆盖预设。`proxy.enabled: false` 会关闭自动检测，等价于所有需代理上游跳过。
+| server | MCP 端点 | Keyless | 代理 | 搜索 / 抓取工具 | Key 获取（可选） |
+|--------|----------|---------|-----------|-----------------|------------------|
+| `parallel` | `https://search.parallel.ai/mcp` | ✅ | ❌（直连） | `web_search` / `web_fetch` | https://platform.parallel.ai/ |
+| `anysearch` | `https://api.anysearch.com/mcp` | ✅（按出口 IP 限流） | ❌（直连，国内友好） | `search` / `extract` | https://www.anysearch.com/console/api-keys |
+| `exa` | `https://mcp.exa.ai/mcp` | ✅（低限流） | 有代理则走 | `web_search_exa` / `web_fetch_exa` | https://dashboard.exa.ai/api-keys |
+| `firecrawl` | `https://mcp.firecrawl.dev/v2/mcp` | ✅（按 IP 每日限额） | 有代理则走 | `firecrawl_search` / `firecrawl_scrape` | https://www.firecrawl.dev/app/api-keys |
+
+- **代理是可达性优化，不是准入条件**：`exa`、`firecrawl` 默认「有代理则走代理、无代理直连」——检测到代理时用代理，否则直连，不再因为「未检测到代理」被整轮跳过。每个 server 可用 `requires_proxy` 覆盖：`true` = 硬性要求代理、无代理则跳过，`false` = 强制直连；`parallel`、`anysearch` 恒直连。代理在运行中变得可用或不可用时，下一次请求即生效，无需重启。
 - **Key 可选**：每个 server 的 `api_key` 或 `sk_list` 为空时走匿名 keyless；配置后自动带鉴权头并支持多 Key 轮转。鉴权失败（401/403/unauthorized/forbidden/invalid api key）只标记该 Key 无效（30 分钟）并换下一把，Key 池耗尽后才冷却该 server；连接/超时等其它错误直接冷却该 server 并级联，其余 Key 保持可用。Key 只写入本地配置，不会出现在日志或响应中。
-- **2026-10-20 国内直连实测**（安徽联通）：四个端点均可直连；AnySearch 中文结果最稳定，Parallel 延迟最低，Exa 突发约 7 次后触发匿名限流（约 60s 恢复），Firecrawl 匿名额度按出口 IP 分配。需代理标记按“国内网络友好度”默认给出，可按实际出口覆盖。
+- **2026-10-20 国内直连实测**（安徽联通）：四个端点均可直连；AnySearch 中文结果最稳定，Parallel 延迟最低，Exa 突发约 7 次后触发匿名限流（约 60s 恢复），Firecrawl 匿名额度按出口 IP 分配。代理标记按“国内网络友好度”默认给出（`exa`/`firecrawl` 默认有代理则走、无则直连），可按实际出口用 `requires_proxy` 覆盖。
 - **策略**：`priority`（默认，稳定优先）每次从第一个可用 server 开始；`round-robin` 跨请求轮转起始 server。
 - **本地引擎负载轮转**：`rotation_engines` 可把 `so360` / `bing` / `baidu_web` 等本地引擎追加到主轮转池（顺序在 MCP server 之后）。例如 `[so360]` 让约 1/5 的请求走 360，降低 MCP 匿名限流概率；想提高引擎占比就减少 `servers` 数量（只留 parallel + so360 即约 50/50）。
 - **降级链**：主轮转池（MCP → `rotation_engines`）全部失败后，按 `fallback_engines` 顺序降级；默认 `[bing, so360]`（未启用的自动跳过；so360 默认关闭，默认安装通常只经 Bing 降级），显式 `[]` 表示不做本地降级。`fallback_engines` 也失败后，仍由 `smartsearch` 统一回退 Bing，与项目其它模式一致。
@@ -299,8 +305,8 @@ mcp_hub:
 | 值 | 行为 |
 |----|------|
 | `off`（默认） | 保持原有 cleanfetch：webfetch → Jina Reader；不使用 MCP |
-| `fallback` | 先走 webfetch → Jina；两者都失败后，再按级联顺序尝试 MCP 抓取 |
-| `prefer` | 先按级联顺序尝试 MCP 抓取；失败后降级到 webfetch → Jina |
+| `fallback` | 先走 webfetch → Jina；两者都失败后，再按级联顺序尝试远端链（托管 MCP → 供应商 fetch API） |
+| `prefer` | 先按级联顺序尝试远端链（托管 MCP → 供应商 fetch API）；失败后降级到 webfetch → Jina |
 
 降级与安全约束：
 
@@ -308,6 +314,8 @@ mcp_hub:
 - **PDF 不走 MCP**：URL 以 `.pdf` 结尾时始终走本地 PDF/MinerU 链路，避免丢失分页与 OCR 能力。
 - **预检不跳过**：MCP 抓取前仍执行 `validateURLSecurity`（私网/DNS rebinding）与 `headCheck`（大小上限）。
 - **输出上限**：单个网页最多返回 `mcp_hub.max_fetch_chars` 字符，超出截断并注明原长度。
+- **远端链顺序**：`mcphub` 托管 MCP（服务端渲染，能拿到 JS 页面正文）→ 供应商 fetch API（TinyFish/Keenable，纯 HTTP 抓取）→ 本地 webfetch/Jina，任一层成功即返回。托管 MCP 排在前面是因为供应商 fetch API 对客户端渲染页面只返回应用外壳（实测 TinyFish 对纯 SPA 返回 56 字符空壳），排后面等于把渲染能力挡在门外。
+- **与 apipool 供应商的重合**：托管 MCP 的 `exa` / `anysearch` 与 apipool / hybrid 的同名供应商指向同一上游服务的不同入口（前者多走匿名档、按出口 IP 限流，后者用你配置的 Key），两者额度口径独立但共用出口 IP，抓取改用托管优先后会先消耗匿名档。
 - **独立冷却**：搜索与抓取的冷却状态分开记录；抓取站点级错误不会让该 server 的搜索一起冷却。`mode=mcphub` 且 `fetch_mode` 非 off 时，cleanfetch 复用搜索 Hub，Key 池与冷却表共用。
 - **抓取需要 `cleanfetch.enabled=true`**；`fetch_mode` 仅增强 URL 抓取，不影响 `result_ref` 读取。
 
@@ -321,10 +329,20 @@ mcp_hub:
 
 | 参数 | 类型 | 必填 | 说明 |
 |------|------|------|------|
-| `query` | string | ✅ | 搜索关键词 |
+| `query` | string | ❌ | 搜索关键词；与 `queries` 二选一 |
+| `queries` | string[] | ❌ | 批量查询（最多 5 条），与 `query` 二选一；每条独立检索，结果按查询分节返回，单条失败不影响其它查询 |
 | `intent` | string | ❌ | 搜索意图（仅 LLM 启用时生效，未启用时自动移除该参数节省上下文） |
 | `time_range` | int | ❌ | 搜索时间范围（月），默认 3。`1`=近 1 个月，`6`=近半年，`12`=近一年，`0`=不限。豆包 Custom 会映射为 `OneDay`/`OneWeek`/`OneMonth`/`OneYear`；元宝映射为 `dN`/`mN`/`yN`；豆包 Global 无时间过滤接口，忽略 |
+| `depth` | string | ❌ | 检索深度预设：`fast`（不抓正文）/ `balanced`（默认，沿用 `fetch_top_n`）/ `deep`（默认抓前 3 条正文并启用 24000 字符预算）；显式 `fetch_top_n` / `max_chars` 优先。仅作用于 web 来源正文 |
+| `sources` | string[] | ❌ | 来源类型：`web`（默认）/ `academic`；可同时指定，`academic` 需 `academic.enabled=true` |
+| `max_chars` | int | ❌ | 本次调用的网页正文总字符预算，所有 web 结果共享；不传或 `0` 表示不额外裁剪。超出时按结果顺序分配：排名靠前的结果优先保留正文，每条至少保留 200 字符（预算极小时从首条开始分配），尾部截断并提示用 `cleanfetch` 读取全文。仅作用于 web 来源 |
 | `fetch_top_n` | int | ❌ | 正文抓取模式：不传时与旧版一致，只返回引擎/供应商自带内容（服务端 `smartsearch.fetch_top_n` 可改默认，默认 `0` 不抓）；传 `0` 表示只要标题摘要和 URL；传 `1-5` 表示为前 N 条获取页面原文——支持原文传参的 API 引擎（Tavily/Exa/豆包）直接走快速路径，网页引擎内部抓取（无需 `cleanfetch.enabled`，webfetch 惰性初始化）；已有足量正文的条目自动跳过；抓取被反爬防护（JS 挑战/WAF）拦截时在该条结果上显式标注 |
+| `include_domains` | string[] | ❌ | 只保留这些域名（含子域）的 web 结果，最多 20 条；`example.com`、`www.example.com`、`*.example.com` 与完整 URL 都按 host 归一化。为空表示不设白名单；与 `exclude_domains` 冲突时排除优先。过滤在正文抓取与结果截断前执行 |
+| `exclude_domains` | string[] | ❌ | 排除这些域名（含子域）的 web 结果，最多 20 条；写法同 `include_domains`。优先级高于白名单，被排除的结果不参与 `fetch_top_n` 抓取。仅作用于 web 来源 |
+
+`depth`、`max_chars` 与 `fetch_top_n` 只塑造 web 分节的正文。只请求 `sources: ["academic"]` 时，显式传这三个参数会返回错误，避免参数被静默忽略；混合请求时学术分节按自身默认返回。`include_domains` / `exclude_domains` 同样只作用于 web 来源，只请求 academic 时传它们会返回错误。
+
+**域名过滤语义**：按结果 URL 的 host 做后缀匹配，`example.com` 覆盖其全部子域，`www.` 前缀与大小写不敏感；`exclude_domains` 与白名单冲突时排除优先。过滤在引擎结果合并后、单引擎 `max_size` 截断与 `fetch_top_n` 抓取之前执行——hybrid 编排层在 per-engine maxsize 前按请求级 context 过滤，白名单命中但排名靠后的结果不会被提前截掉，被排除的 URL 也不会浪费抓取预算。缓存键包含两组归一化名单，不同过滤条件互不复用；名单顺序不影响缓存键与匹配结果。
 
 返回结果默认附带来源引擎和相关性分数（Tavily / 豆包 Custom 等支持 score 的引擎）。可通过 `smartsearch.show_meta: false` 关闭。
 
@@ -386,6 +404,8 @@ URL 抓取需配置 `cleanfetch.enabled: true`；引用读取不受此开关限�
 
 **站点特判**：`github.com` 页面 HTML 是 JS 渲染、常规抓取拿不到正文，命中即改走 GitHub REST API（不做 HEAD 预检）——仓库根输出元数据（描述/★/语言/许可证/最近推送）+ README 原文；`blob` 页走 contents API 取源文件（`Accept: application/vnd.github.raw`，不走国内不可达的 raw.githubusercontent CDN）；`issues`/`pull` 等动态页不在接管范围。API 失败（限流/403/未接管路径）自动回落常规 webfetch → Jina Reader 抓取链。API 匿名档 60 次/小时，配置 `github.api_key`（或 `token_list`）后提额 5000 次/小时，与 GitHub 搜索引擎共用同一批 token。
 
+StackExchange / Wikipedia / arXiv 同样走站点特判：StackExchange 问题页走 API v2.3（Markdown 正文、已采纳回答优先、最多 5 个回答和 30 条评论）；Wikipedia `/wiki/` 条目走 MediaWiki extract API（纯文本正文）；arXiv `/abs/` 与 `/html/` 走 export API（标题、作者、摘要、分类、DOI）。任一专用 API 失败自动回落常规 webfetch → Jina Reader 链，`/pdf/` 仍走 PDF 解析分支。
+
 批量模式（`urls`）下每条 URL 独立预检与抓取，单条失败不影响其它，结果按 URL 分节返回；只传 `url` 时输出与旧版一致。
 
 **适用边界**：抓取已知 URL 的正文；发现新来源请先用 `smartsearch`（本工具不做检索）。
@@ -429,7 +449,7 @@ URL 抓取需配置 `cleanfetch.enabled: true`；引用读取不受此开关限�
 
 #### cleanfetch 引用读取
 
-始终注册，只接受本服务返回的 `result_ref`。调用 `cleanfetch(result_ref, offset=0, limit=4096)`，按 `next_offset` 续读到 `eof=true`；单次最多 8192 Unicode 字符，正文在 `content`。无需 Docker 或宿主文件权限，不重新请求来源；沿用 `/mcp` 鉴权。引用跨 MCP 会话有效，重启、过期/清理或检测到文件身份/大小/修改时间变化后失效。完整契约见 [API 文档](api.md#长结果读取)。
+始终注册，只接受本服务返回的 `result_ref`。调用 `cleanfetch(result_ref, offset=0, limit=4096)`，按 `next_offset` 续读到 `eof=true`；单次最多 8192 Unicode 字符，正文在 `content`。响应只返回一份 JSON 文本，不再把同一份正文重复放进 `structuredContent`。无需 Docker 或宿主文件权限，不重新请求来源；沿用 `/mcp` 鉴权。引用跨 MCP 会话有效，重启、过期/清理或检测到文件身份/大小/修改时间变化后失效。完整契约见 [API 文档](api.md#长结果读取)。
 
 ### `file_search` — 本地文件快速检索
 

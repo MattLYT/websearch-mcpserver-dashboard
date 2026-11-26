@@ -12,6 +12,7 @@ import (
 	"unicode"
 
 	"websearch/pkg/config"
+	"websearch/pkg/errcode"
 	"websearch/pkg/i18n"
 	"websearch/pkg/log"
 	"websearch/pkg/search/core"
@@ -44,6 +45,7 @@ type HybridSearchImpl struct {
 	maxSize            int                     // 全局最大结果数（按 score 排序后截断），0 = 不限
 	engineNames        []string                // 与 engines 一一对应的引擎名
 	enhance            bool                    // 是否启用 Wigolo 本地评分增强
+	primarySourceBoost bool                    // 数据/统计意图下的官方一手源加分（默认启用）
 	relevanceThreshold float64                 // 增强后的相关性阀值
 	mmr                config.MMRConfig        // MMR 多样性重排配置（Enabled=false 时不重排）
 	offTopicGuardMode  string                  // off-topic 守卫模式（config.OffTopicGuard*；零值 = enforce 保持直构行为，配置层缺省 shadow 经 mode/factory 注入）
@@ -72,7 +74,7 @@ func NewHybridSearch(engines ...core.SearchInf) *HybridSearchImpl {
 	for i, e := range engines {
 		names[i] = e.Name()
 	}
-	return &HybridSearchImpl{engines: engines, engineNames: names, engineMap: make(map[string]EngineFilter)}
+	return &HybridSearchImpl{engines: engines, engineNames: names, engineMap: make(map[string]EngineFilter), primarySourceBoost: true}
 }
 
 // SetFilters 设置 per-engine 过滤配置。
@@ -89,6 +91,11 @@ func (h *HybridSearchImpl) SetMaxSize(n int) {
 func (h *HybridSearchImpl) SetEnhance(enabled bool, threshold float64) {
 	h.enhance = enabled
 	h.relevanceThreshold = threshold
+}
+
+// SetPrimarySourceBoost 设置数据/统计意图下的官方一手源加分（默认启用）。
+func (h *HybridSearchImpl) SetPrimarySourceBoost(enabled bool) {
+	h.primarySourceBoost = enabled
 }
 
 // SetMMR 设置 MMR 多样性重排配置（仅在评分增强启用时生效）。
@@ -165,14 +172,16 @@ func (h *HybridSearchImpl) run(ctx context.Context, query string, lookbackDays i
 			defer wg.Done()
 			started := time.Now()
 			results, err := h.callEngine(ctx, e, query, lookbackDays, withTimeRange)
-			telemetry.Record(telemetry.Event{Kind: "provider", Provider: e.Name(), Query: query, Success: err == nil, Duration: time.Since(started), ResultCount: len(results), Error: err})
+			if errcode.CodeOf(err) != errcode.QuotaSkip {
+				telemetry.RecordEventContext(ctx, telemetry.Event{Kind: "provider", Provider: e.Name(), Query: query, Success: err == nil, Duration: time.Since(started), ResultCount: len(results), Error: err})
+			}
 			ch <- indexedResult{index: idx, results: results, err: err}
 		}(i, engine)
 	}
 
 	wg.Wait()
 	close(ch)
-	return h.mergeResults(query, ch)
+	return h.mergeResults(query, core.DomainFilterFromContext(ctx), ch)
 }
 
 // errEngineTimeout 引擎未在软超时内返回（引擎自身仍在后台收尾）。
@@ -248,7 +257,7 @@ func (h *HybridSearchImpl) storeDiagnostics(d core.SearchDiagnostics) {
 
 // mergeResults 合并多引擎搜索结果：off-topic 整桶守卫、去重、过滤、截断，
 // 全程收集失败清单与过滤丢弃统计（core.SearchDiagnostics），诊断随返回值传递。
-func (h *HybridSearchImpl) mergeResults(query string, ch <-chan indexedResult) ([]core.SearchResult, core.SearchDiagnostics, error) {
+func (h *HybridSearchImpl) mergeResults(query string, filter core.DomainFilter, ch <-chan indexedResult) ([]core.SearchResult, core.SearchDiagnostics, error) {
 	var merged []core.SearchResult
 	var buckets []core.ScoreBucket // 评分增强所需的 per-engine 排序桶
 	diag := core.SearchDiagnostics{}
@@ -304,6 +313,20 @@ func (h *HybridSearchImpl) mergeResults(query string, ch <-chan indexedResult) (
 			}
 			engineSeen[normalizedURL] = struct{}{}
 			unique = append(unique, r)
+		}
+
+		// 域名过滤在 score 过滤与单引擎截断之前：include 白名单命中但排名靠后的
+		// 结果不能被 maxsize 先截掉；exclude 命中的结果也不占用截断名额。
+		if !filter.Empty() {
+			filtered := make([]core.SearchResult, 0, len(unique))
+			for _, r := range unique {
+				if filter.Allows(r.Url) {
+					filtered = append(filtered, r)
+				} else {
+					diag.AddFilterDrop(core.FilterDropDomain, 1)
+				}
+			}
+			unique = filtered
 		}
 
 		// score 过滤：引擎不回传 score 时跳过 minScore 筛选
@@ -386,15 +409,28 @@ func (h *HybridSearchImpl) mergeResults(query string, ch <-chan indexedResult) (
 		for _, b := range ebuckets {
 			totalIn += len(b.results)
 		}
-		enhanced := enhance.EnhanceResultsMMR(query, buckets, h.relevanceThreshold, h.maxSize, h.mmr)
+		opts := enhance.DefaultOptions()
+		opts.Threshold = h.relevanceThreshold
+		opts.MaxSize = h.maxSize
+		opts.MMR = h.mmr
+		opts.PrimarySourceBoost = h.primarySourceBoost
+		enhanced := enhance.EnhanceResultsWithOptions(query, buckets, opts)
 		diag.AddFilterDrop(core.FilterDropEnhance, totalIn-len(enhanced))
 		if len(enhanced) == 0 {
+			// 域名过滤清空结果属于可解释的空搜索：返回空结果 + 诊断，
+			// 由工具层统一渲染「无有效结果 + 过滤丢弃数」。
+			if diag.FilterDrops[core.FilterDropDomain] > 0 {
+				return nil, diag, nil
+			}
 			return nil, diag, errors.New(i18n.T("search.hybrid.no_valid_results"))
 		}
 		return enhanced, diag, nil
 	}
 
 	if len(merged) == 0 {
+		if diag.FilterDrops[core.FilterDropDomain] > 0 {
+			return nil, diag, nil
+		}
 		return nil, diag, errors.New(i18n.T("search.hybrid.no_valid_results"))
 	}
 
@@ -649,7 +685,7 @@ func (h *HybridSearchImpl) MergeContent(query string, results []core.SearchResul
 	buf.Grow(1024 * len(results))
 	buf.WriteString(core.MDSearchHeader(query, len(results)))
 	for i, val := range results {
-		if core.ShowMeta {
+		if core.ShowMetaEnabled() {
 			buf.WriteString(core.FormatMDScore(i+1, val.Title, val.Url, val.Engine, core.FormatScore(val.Score), core.FormatDateSource(val.PublishDate, val.DateSource), val.Content))
 		} else {
 			buf.WriteString(core.FormatMD(i+1, val.Title, val.Url, val.Content))
