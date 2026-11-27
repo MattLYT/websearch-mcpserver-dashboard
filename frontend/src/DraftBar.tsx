@@ -14,7 +14,7 @@ export function DraftDiff({ lines }: { lines: DiffLine[] }) {
   </li>)}</ul>;
 }
 
-export function DraftBar() {
+export function DraftBar({ showWriteReason = true }: { showWriteReason?: boolean }) {
   useLocale();
   const draft = useDraft();
   const [intent, setIntent] = useState<'review' | 'retry'>();
@@ -69,7 +69,7 @@ export function DraftBar() {
       <div className="next-draft-summary">
         <strong>{draft.count ? t('web.draft.count', { Count: draft.count }) : t('web.draft.restart_pending')}</strong>
         {invalid.length > 0 && <span role="alert" className="next-draft-error">{invalid[0][0]} · {invalid[0][1].message}</span>}
-        {!draft.canWrite && <span>{draft.writeReason}</span>}
+        {showWriteReason && !draft.canWrite && <span>{draft.writeReason}</span>}
         {notice && notice !== dismissed && <span role={draft.restart?.error || draft.message?.error ? 'alert' : 'status'} className={draft.restart?.error || draft.message?.error ? 'next-draft-error' : ''}>{notice}</span>}
       </div>
       <div className="next-draft-actions">

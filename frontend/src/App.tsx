@@ -105,6 +105,17 @@ export default function App({ views, Features = NoFeatures }: { views?: Register
 
   useLayoutEffect(() => { document.title = `${entry.label} · ${documentTitle}`; }, [entry.label, documentTitle]);
   useEffect(() => {
+    const heading = headingRef.current;
+    const pointer = () => heading?.setAttribute('data-pointer-focus', '');
+    const keyboard = () => heading?.removeAttribute('data-pointer-focus');
+    window.addEventListener('pointerdown', pointer, true);
+    window.addEventListener('keydown', keyboard, true);
+    return () => {
+      window.removeEventListener('pointerdown', pointer, true);
+      window.removeEventListener('keydown', keyboard, true);
+    };
+  }, []);
+  useEffect(() => {
     function update() {
       const next = destinationFromHash();
       if (['#events', '#usage', '#tools'].includes(location.hash)) history.replaceState(null, '', destinationHash(next));
@@ -279,7 +290,7 @@ export default function App({ views, Features = NoFeatures }: { views?: Register
           </main>
         </div>
       </div>
-      <DraftBar />
+      <DraftBar showWriteReason={page !== 'settings' || item === 'storage'} />
     </Features></NavigationContext.Provider></CommandRegistry.Provider>
   );
 }

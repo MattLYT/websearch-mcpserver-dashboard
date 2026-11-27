@@ -124,7 +124,8 @@ function useDraftModel() {
     return () => load.abort();
   }, [locale]);
 
-  const fieldReason = (key: string) => !canWrite || !settings ? writeReason : fieldBlock(settings, key);
+  const fieldLockReason = (key: string) => (settings && (canWrite ? fieldBlock(settings, key) : settings.locked_fields?.[key])) || '';
+  const fieldReason = (key: string) => canWrite ? fieldLockReason(key) : writeReason;
   const value = (key: string) => Object.hasOwn(draft, key) ? draft[key] : settings && saved(settings)[key];
 
   function writeField(key: string, next: SettingValue | undefined, issue?: FieldError) {
@@ -351,7 +352,7 @@ function useDraftModel() {
   }
 
   return {
-    settings, loadError, adminRequest, revision, draft, errors, count: keys.size, phase, canWrite, writeReason, fieldReason, value, stage, setFieldError,
+    settings, loadError, adminRequest, revision, draft, errors, count: keys.size, phase, canWrite, writeReason, fieldReason, fieldLockReason, value, stage, setFieldError,
     undo, refresh, review, diff, cancelReview, save, conflicts, reconcile, hasCredentials, message, restart, retryRestart, restartAndVerify,
     pendingRestart: Boolean(restart || settings?.credential_status?.pending_restart || Object.keys(settings?.pending_changes ?? {}).length),
   };

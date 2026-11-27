@@ -1,4 +1,5 @@
 import { useMemo } from 'react';
+import { useDraft } from './draft';
 import { t, useLocale } from './i18n';
 import { destinationHash, useNavigate, useRegisterCommands } from './navigation';
 import SettingsRoute from './SettingsRoute';
@@ -32,6 +33,7 @@ export function SettingsCommands() {
 export default function Settings({ item, refresh }: { item?: string; refresh: number }) {
   useLocale();
   const navigate = useNavigate();
+  const { canWrite, writeReason, loadError } = useDraft();
   const [section, key] = (item ?? '').split(':');
   const pages = sections();
   const current = pages.find(page => page.id === section) ?? pages[0];
@@ -44,7 +46,10 @@ export default function Settings({ item, refresh }: { item?: string; refresh: nu
           event.preventDefault(); navigate({page:'settings', item:id});
         }}>{label}</a>)}
     </nav>
-    <div className="settings-pane"><Panel item={key} refresh={refresh} /></div>
+    <div className="settings-pane">
+      {!canWrite && current.id !== 'storage' && <p className="settings-permission-note" role={loadError ? 'alert' : 'status'}>{writeReason}</p>}
+      <Panel item={key} refresh={refresh} />
+    </div>
   </div>;
 }
 

@@ -185,6 +185,13 @@ body { margin: 0; }
 .next-main { max-width: 1470px; margin-inline: auto; padding: 28px clamp(20px, 2.7vw, 46px) 32px; }
 .next-heading { justify-content: space-between; margin-block-end: var(--gap); }
 .next-heading h1 { margin: 0; font-size: clamp(25px, 2vw, 32px); letter-spacing: -.035em; font-weight: 650; scroll-margin-top: calc(var(--topbar) + 12px); }
+.next-heading h1:focus { outline: 2px solid var(--next-focus); outline-offset: 3px; }
+@media (forced-colors: none) {
+  .next-heading h1[data-pointer-focus]:focus { outline: none; }
+}
+@media (forced-colors: active) {
+  .next-heading h1:focus { outline-color: Highlight; }
+}
 
 .next-mobile-toggle, .next-mobile-overlay, .next-mobile-rail { display: none; }
 .next-command-overlay, .next-mobile-overlay {

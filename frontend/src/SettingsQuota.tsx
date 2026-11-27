@@ -36,8 +36,8 @@ function SettingsPolicy() {
   const configured = limits && typeof limits === 'object' && !Array.isArray(limits) ? limits : {}
   const period = String(draft.value(resetKey) ?? '')
   const limitRows = [...new Set([...providers, ...Object.keys(configured)])]
-  const reason = (key: string) => draft.fieldReason(key)
-  const blocked = (key: string) => draft.phase !== 'idle' || Boolean(reason(key))
+  const reason = draft.fieldLockReason
+  const blocked = (key: string) => !draft.canWrite || draft.phase !== 'idle' || Boolean(reason(key))
   const dayError = draft.errors[dayKey]
   const limitsError = draft.errors[limitsKey]
   const invalid: Record<string, string> = limitsError?.rawValue ? JSON.parse(limitsError.rawValue) : {}
@@ -64,10 +64,7 @@ function SettingsPolicy() {
   return <section className="settings-data-panel" aria-labelledby="quota-policy-title">
     <header className="settings-data-header"><div><h2 id="quota-policy-title">{t('web.settingsData.quota_policy')}</h2>
       <p>{t('web.settingsData.quota_policy_help')}</p></div></header>
-    {!draft.settings
-      ? <DataReadNote loading={!draft.loadError} error={draft.loadError} />
-      : <>
-        {!draft.canWrite && <p className="settings-data-note">{draft.writeReason}</p>}
+    {draft.settings && <>
         <div className="settings-policy-cycle">
           <label>{t('web.config.quota_reset')}
             <select value={period} disabled={blocked(resetKey)} title={reason(resetKey)} onChange={event => {
@@ -80,18 +77,18 @@ function SettingsPolicy() {
           <label><span id="quota-reset-day-label">{t('web.config.quota_reset_day')}</span>
             <input type="number" min={1} max={28} step={1} inputMode="numeric"
               value={dayError?.rawValue ?? String(draft.value(dayKey) ?? '')} aria-invalid={Boolean(dayError)}
-              aria-labelledby="quota-reset-day-label" aria-describedby="quota-reset-day-note" disabled={blocked(dayKey) || period !== 'monthly'} title={reason(dayKey)}
+              aria-labelledby="quota-reset-day-label" aria-describedby="quota-reset-day-note" disabled={blocked(dayKey) || period !== 'monthly'}
               onChange={event => {
                 const { value: raw, valueAsNumber: value } = event.currentTarget
                 if (Number.isInteger(value) && value >= 1 && value <= 28) draft.stage(dayKey, value)
                 else draft.setFieldError(dayKey, t('web.settingsData.day_invalid'), raw)
               }} />
-            <small id="quota-reset-day-note" className={dayError ? 'settings-data-error' : undefined}>{dayError?.message ?? t('web.config.monthly_only')}</small>
+            <small id="quota-reset-day-note" className={dayError ? 'settings-data-error' : undefined}>{dayError?.message || reason(dayKey) || t('web.config.monthly_only')}</small>
           </label>
         </div>
         <fieldset className="settings-policy-fieldset" disabled={blocked(enforceKey)}>
           <legend>{t('web.config.quota_enforced_providers')}</legend>
-          <p>{t('web.config.quota_enforced_help')}{reason(enforceKey) && draft.canWrite && <> · {reason(enforceKey)}</>}</p>
+          <p>{t('web.config.quota_enforced_help')}{reason(enforceKey) && <> · {reason(enforceKey)}</>}</p>
           <div className="settings-policy-providers">{providers.map(provider => <label key={provider}>
             <input type="checkbox" checked={selected.includes(provider)} onChange={event => {
               const next = event.target.checked ? [...selected, provider] : selected.filter(id => id !== provider)
@@ -101,7 +98,7 @@ function SettingsPolicy() {
         </fieldset>
         <fieldset className="settings-policy-fieldset" disabled={blocked(limitsKey)}>
           <legend>{t('web.settingsData.per_key_limits')}</legend>
-          <p>{t('web.settingsData.per_key_help')}{reason(limitsKey) && draft.canWrite && <> · {reason(limitsKey)}</>}</p>
+          <p>{t('web.settingsData.per_key_help')}{reason(limitsKey) && <> · {reason(limitsKey)}</>}</p>
           {limitsError && <p className="settings-data-error" id="quota-limits-issue" role="alert">{limitsError.message}</p>}
           <div className="settings-policy-limits">{limitRows.map(provider => <label key={provider}>
             <span>{providerLabel(provider)}</span>
@@ -267,7 +264,6 @@ export default function SettingsQuota({ refresh }: { refresh: number }) {
         </div>
       </header>
       <DataReadNote loading={snapshot.loading} error={snapshot.error} stale={Boolean(snapshot.data)} />
-      {!draft.canWrite && rows.some(item => item.local_usage?.status === 'available') && <p className="settings-data-note">{draft.writeReason}</p>}
       {snapshot.data && (rows.length ? <div className="settings-quota-scroll" tabIndex={0} role="region" aria-labelledby="quota-ledger-title">
         <table className="settings-quota-table">
           <thead><tr><th scope="col">{t('web.label.provider')}</th><th scope="col">{t('web.quota.official')}</th><th scope="col">{t('web.settingsData.local_ledger')}</th></tr></thead>

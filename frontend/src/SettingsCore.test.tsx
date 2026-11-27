@@ -4,6 +4,8 @@ import type { ReactNode } from 'react';
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
 import { DraftBar } from './DraftBar';
 import { DraftProvider, useDraft, type SettingsView } from './draft';
+import { NavigationContext } from './navigation';
+import Settings from './Settings';
 import SettingsRoute from './SettingsRoute';
 import SettingsService from './SettingsService';
 
@@ -44,6 +46,29 @@ beforeEach(() => {
 afterEach(() => vi.unstubAllGlobals());
 
 describe('Settings routing and service configuration', () => {
+  it('shows the shared administrator notice once and retains field locks across settings subpages', async () => {
+    const reason = 'No administrator password is configured';
+    request.mockImplementation(async () => response({ ...settings, admin_password_configured: false,
+      write_access: { allowed: false, reason }, locked_fields: { log_level: 'Managed by the service environment' },
+      pending_changes: { language: 'zh' },
+    }));
+    const page = (item: string) => <DraftProvider><NavigationContext.Provider value={vi.fn()}>
+      <Settings item={item} refresh={0} /><DraftBar showWriteReason={false} />
+    </NavigationContext.Provider></DraftProvider>;
+    const view = render(page('service'));
+    expect(await screen.findByText(reason)).toBeInTheDocument();
+    expect(screen.getAllByText(reason)).toHaveLength(1);
+    const logLevel = screen.getByRole('combobox', { name: 'Log level' });
+    expect(logLevel).toBeDisabled();
+    expect(logLevel).toHaveAccessibleDescription('Managed by the service environment');
+    expect(screen.getByRole('combobox', { name: 'Proxy policy' })).toBeDisabled();
+    expect(screen.getByRole('button', { name: 'Restart WebSearch' })).toBeDisabled();
+
+    view.rerender(page('routing'));
+    expect(screen.getAllByText(reason)).toHaveLength(1);
+    expect(screen.getByRole('radio', { name: 'hybrid' })).toBeDisabled();
+  });
+
   it('changes route modes and stages the reordered provider list without writing', async () => {
     const user = userEvent.setup();
     mount(<SettingsRoute refresh={0} />);

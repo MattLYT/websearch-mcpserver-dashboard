@@ -35,10 +35,10 @@ function ProxyPolicy() {
   const id = useId();
   const value = draft.value('proxy.enabled');
   const mode = value === true ? 'enabled' : value === false ? 'disabled' : 'auto';
-  const reason = draft.fieldReason('proxy.enabled');
+  const reason = draft.fieldLockReason('proxy.enabled');
   const note = draft.errors['proxy.enabled']?.message || reason;
   return <div className="cap-field"><label htmlFor={id}>{t('web.config.proxy_mode')}</label>
-    <select id={id} value={mode} disabled={Boolean(reason) || draft.phase !== 'idle'} aria-describedby={note ? `${id}-issue` : undefined}
+    <select id={id} value={mode} disabled={!draft.canWrite || Boolean(reason) || draft.phase !== 'idle'} aria-describedby={note ? `${id}-issue` : undefined}
       onChange={event => draft.stage('proxy.enabled', event.target.value === 'auto' ? null : event.target.value === 'enabled')}>
       <option value="auto">{t('web.config.proxy_auto')}</option>
       <option value="enabled">{t('web.config.proxy_explicit')}</option>
@@ -207,7 +207,6 @@ function ServiceMaintenance() {
 }
 
 export default function SettingsService({ item, refresh: _refresh }: { item?: string; refresh: number }) {
-  const draft = useDraft();
   useEffect(() => {
     if (item !== 'recovery') return;
     const frame = requestAnimationFrame(() => {
@@ -224,16 +223,15 @@ export default function SettingsService({ item, refresh: _refresh }: { item?: st
     'dashboard.suspension.max_ban_time_on_fail': t('web.label.pause_ceiling'),
   };
   return <div className="set-core">
-    {!draft.canWrite && <p className="cap-permission cap-note">{draft.writeReason}</p>}
     <section className="cap-panel" aria-labelledby="set-service-config">
       <header className="cap-panel-head"><h2 id="set-service-config">{t('web.page.service_operations')}</h2><p>{t('web.settingsCore.service_help')}</p></header>
-      <CapabilityFields fields={[
+      <CapabilityFields fieldHintsOnly fields={[
         select('language', t('web.config.language'), { auto: t('web.next.auto'), zh: '中文', en: 'English' }),
         select('log_level', t('web.config.log_level'), ['trace', 'debug', 'info', 'warn', 'error', 'fatal', 'panic', 'disabled']),
       ]} />
       <div className="set-service-proxy">
         <ProxyPolicy />
-        <CapabilityFields fields={[
+        <CapabilityFields fieldHintsOnly fields={[
           { kind: 'text', key: 'proxy.endpoint', label: t('web.config.proxy_endpoint'), maxLength: 2048, check: validProxy, issue: proxyHelp, help: proxyHelp, sensitiveEndpoint: true },
           toggle('proxy.api_providers', t('web.config.api_proxy')),
         ]} />
@@ -241,7 +239,7 @@ export default function SettingsService({ item, refresh: _refresh }: { item?: st
     </section>
     <section className="cap-panel" aria-labelledby="set-service-observations">
       <header className="cap-panel-head"><h2 id="set-service-observations">{t('web.settingsCore.observation')}</h2></header>
-      <CapabilityFields fields={[
+      <CapabilityFields fieldHintsOnly fields={[
         count('dashboard.retention_days', t('web.config.telemetry_retention'), 1, 36500),
         count('rate_limit.per_sec', t('web.config.per_second'), 1, 100000),
         count('rate_limit.per_min', t('web.config.per_minute'), 1, 1000000),
@@ -252,12 +250,12 @@ export default function SettingsService({ item, refresh: _refresh }: { item?: st
       <details className="set-advanced">
         <summary>{t('web.label.observation_warning_pause_window')}</summary>
         <p className="cap-note">{durationHelp}</p>
-        <CapabilityFields fields={Object.entries(duration).map(([key, label]) => configText(key, label, 32))} />
+        <CapabilityFields fieldHintsOnly fields={Object.entries(duration).map(([key, label]) => configText(key, label, 32))} />
       </details>
     </section>
     <section className="cap-panel" aria-labelledby="set-service-brand">
       <header className="cap-panel-head"><h2 id="set-service-brand">{t('web.settingsCore.server_appearance')}</h2><p>{t('web.settingsCore.brand_help')}</p></header>
-      <CapabilityFields fields={[
+      <CapabilityFields fieldHintsOnly fields={[
         configText('dashboard.brand.title', t('web.config.brand_title'), 256, raw => [...raw].length <= 128 && raw.trim() === raw && !/[\p{Cc}]/u.test(raw)),
         select('dashboard.brand.theme', t('web.config.brand_theme'), { green: t('web.next.pine'), blue: t('web.next.blue'), mono: t('web.next.graphite') }),
         { kind: 'text', key: 'dashboard.brand.accent', label: t('web.config.brand_accent'), maxLength: 7, check: raw => !raw || /^#(?:[0-9a-f]{3}|[0-9a-f]{6})$/i.test(raw),

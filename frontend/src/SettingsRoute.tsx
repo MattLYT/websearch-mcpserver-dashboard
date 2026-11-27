@@ -25,8 +25,8 @@ function toStrings(value: unknown): string[] {
 
 function OrderedProviders({ path, label, required = false }: { path: string; label: string; required?: boolean }) {
   const draft = useDraft();
-  const reason = draft.fieldReason(path);
-  const unavailable = Boolean(reason) || draft.phase !== 'idle';
+  const reason = draft.fieldLockReason(path);
+  const unavailable = !draft.canWrite || Boolean(reason) || draft.phase !== 'idle';
   const active = toStrings(draft.value(path));
   const choices = [...new Set([...active, ...(draft.settings?.options?.[path] ?? [])])];
 
@@ -67,7 +67,7 @@ export function MapSetting({ path, label, parseEntry }: {
 }) {
   const draft = useDraft();
   const id = useId();
-  const reason = draft.fieldReason(path);
+  const reason = draft.fieldLockReason(path);
   const issue = draft.errors[path];
   const value = draft.value(path);
   const [buffer, setBuffer] = useState<{ value: SettingValue; text: string }>();
@@ -76,7 +76,7 @@ export function MapSetting({ path, label, parseEntry }: {
     : entries.map(([key, item]) => `${key} = ${item}`).join('\n'));
 
   // Keep textarea formatting while typing valid values, and reset when the staged map is discarded.
-  return <MappingEditor key={path} label={label} reason={reason} id={id} disabled={Boolean(reason) || draft.phase !== 'idle'}
+  return <MappingEditor key={path} label={label} reason={reason} id={id} disabled={!draft.canWrite || Boolean(reason) || draft.phase !== 'idle'}
     text={text} error={issue?.message} setValue={raw => {
       const staged = new Map<string, string | number>();
       for (const row of raw.split('\n').map(line => line.trim()).filter(Boolean)) {
@@ -109,7 +109,7 @@ function MappingEditor({ label, id, reason, disabled, text, error, setValue }: {
 function ModePolicies({ mode }: { mode: string | undefined }) {
   const draft = useDraft();
   if (mode === 'apipool') return <section aria-label="API Pool" className="set-policy">
-    <CapabilityFields fields={[select('apipool.strategy', t('web.config.strategy'), ['round-robin', 'priority', 'weighted'])]} />
+    <CapabilityFields fieldHintsOnly fields={[select('apipool.strategy', t('web.config.strategy'), ['round-robin', 'priority', 'weighted'])]} />
     <OrderedProviders path="apipool.engines" label={t('web.config.pool_order')} required />
     <details className="set-advanced" open={draft.value('apipool.strategy') === 'weighted' ? true : undefined}>
       <summary>{t('web.config.pool_weights')}</summary>
@@ -121,7 +121,7 @@ function ModePolicies({ mode }: { mode: string | undefined }) {
   </section>;
 
   if (mode === 'mcphub') return <section aria-label="MCPHub" className="set-policy">
-    <CapabilityFields fields={[
+    <CapabilityFields fieldHintsOnly fields={[
       select('mcp_hub.strategy', t('web.config.strategy'), ['priority', 'round-robin']),
       count('mcp_hub.timeout_sec', t('web.config.timeout'), 1, 3600),
       count('mcp_hub.fetch_timeout_sec', t('web.config.fetch_timeout'), 1, 3600),
@@ -134,7 +134,7 @@ function ModePolicies({ mode }: { mode: string | undefined }) {
   </section>;
 
   if (mode === 'hybrid' || mode === 'engine') return <section className="set-policy">
-    <CapabilityFields fields={[
+    <CapabilityFields fieldHintsOnly fields={[
       count('smartsearch.engine_timeout_sec', t('web.config.engine_timeout'), -1, 3600),
       toggle('smartsearch.enhance', t('web.config.enhance')),
       select('smartsearch.off_topic_guard', t('web.config.off_topic_guard'), ['shadow', 'enforce', 'off']),
@@ -148,8 +148,8 @@ export default function SettingsRoute({ refresh: _refresh }: { refresh: number }
   const draft = useDraft();
   const mode = draft.value('mode');
   const current = typeof mode === 'string' ? mode : undefined;
-  const modeReason = draft.fieldReason('mode');
-  const locked = Boolean(modeReason) || draft.phase !== 'idle';
+  const modeReason = draft.fieldLockReason('mode');
+  const locked = !draft.canWrite || Boolean(modeReason) || draft.phase !== 'idle';
   const single = singleProviders.find(provider => provider === current);
   const descriptions = {
     hybrid: t('web.mode.enabled_api_and_web_engines_run_concurrently_when_their_cond'),
@@ -192,7 +192,7 @@ export default function SettingsRoute({ refresh: _refresh }: { refresh: number }
     </section>
     {draft.settings && <section className="cap-panel" aria-labelledby="set-route-defaults">
       <header className="cap-panel-head"><h2 id="set-route-defaults">{t('web.settingsCore.route_defaults')}</h2></header>
-      <CapabilityFields fields={[
+      <CapabilityFields fieldHintsOnly fields={[
         count('upstream_timeout_sec', t('web.label.upstream_timeout_seconds'), 0, 360),
         toggle('cache.enabled', t('web.label.enable_cache')),
         count('cache.cleanup_interval', t('web.settingsCore.cache_cleanup'), 0, 360),

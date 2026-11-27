@@ -2,7 +2,7 @@
 .set-mode-field, .set-list-field { min-width: 0; padding: 0; margin: 0; border: 0; }
 .set-mode-field legend, .set-list-field legend { padding: 0; margin-bottom: 8px; font-size: 13px; font-weight: 650; }
 .set-mode-grid { display: grid; grid-template-columns: repeat(2, minmax(0, 1fr)); gap: 8px; }
-.set-mode-card { display: flex; align-items: start; gap: 8px; min-height: 68px; padding: 10px; border: 1px solid var(--cap-control-border); border-radius: 9px; cursor: pointer; }
+.set-mode-card { display: flex; align-items: start; gap: 8px; min-height: 68px; padding: 10px; border: 1px solid var(--line); border-radius: 9px; cursor: pointer; }
 .set-mode-card:hover:not(:has(:disabled)) { background: var(--soft); }
 .set-mode-card:has(:checked) { background: var(--cap-tint); border-color: var(--cap-focus); }
 .set-mode-card:has(:disabled) { color: var(--muted); cursor: default; }

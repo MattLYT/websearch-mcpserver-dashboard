@@ -137,14 +137,15 @@ function normalizeHost(token: string): string | undefined {
 
 const separators = /[\s,，]+/u;
 
-function BlockedHosts({ field }: { field: Field }) {
+function BlockedHosts({ field, fieldHintsOnly }: { field: Field; fieldHintsOnly: boolean }) {
   const draft = useDraft();
   const id = useId();
   const [input, setInput] = useState<string | null>(null);
   const fieldValue = draft.value(field.key);
   const hosts = Array.isArray(fieldValue) ? fieldValue.filter((entry): entry is string => typeof entry === 'string') : [];
   const issue = draft.errors[field.key];
-  const disabled = Boolean(draft.fieldReason(field.key)) || draft.phase !== 'idle';
+  const reason = fieldHintsOnly ? draft.fieldLockReason(field.key) : draft.fieldReason(field.key);
+  const disabled = !draft.canWrite || Boolean(reason) || draft.phase !== 'idle';
   const raw = input ?? issue?.rawValue ?? '';
 
   function add(text: string) {
@@ -190,20 +191,20 @@ function BlockedHosts({ field }: { field: Field }) {
       <button className="cap-button" type="button" disabled={disabled || !raw.trim()} onClick={() => add(raw)}>{t('web.capNext.add_host')}</button>
     </div>
     <small id={`${id}-help`}>{t('web.capNext.host_help')}</small>
-    <small id={`${id}-issue`} className={issue ? 'cap-error' : undefined} role={issue ? 'alert' : undefined}>{issue?.message || draft.fieldReason(field.key)}</small>
+    <small id={`${id}-issue`} className={issue ? 'cap-error' : undefined} role={issue ? 'alert' : undefined}>{issue?.message || reason}</small>
   </div>;
 }
 
-function CapabilityField({ field }: { field: Field }) {
+function CapabilityField({ field, fieldHintsOnly }: { field: Field; fieldHintsOnly: boolean }) {
   const store = useDraft();
   const id = useId();
-  const reason = store.fieldReason(field.key);
+  const reason = fieldHintsOnly ? store.fieldLockReason(field.key) : store.fieldReason(field.key);
   const issue = store.errors[field.key];
   const value = store.value(field.key);
-  const disabled = Boolean(reason) || store.phase !== 'idle';
+  const disabled = !store.canWrite || Boolean(reason) || store.phase !== 'idle';
   const note = issue?.message || reason || field.help;
   const messageId = `${id}-issue`;
-  if (field.kind === 'hosts') return <BlockedHosts field={field} />;
+  if (field.kind === 'hosts') return <BlockedHosts field={field} fieldHintsOnly={fieldHintsOnly} />;
 
   function edit(raw: string) {
     if (field.kind === 'number') {
@@ -236,6 +237,6 @@ function CapabilityField({ field }: { field: Field }) {
   </div>;
 }
 
-export function CapabilityFields({ fields }: { fields: Field[] }) {
-  return <div className="cap-field-grid">{fields.map(field => <CapabilityField key={field.key} field={field} />)}</div>;
+export function CapabilityFields({ fields, fieldHintsOnly = false }: { fields: Field[]; fieldHintsOnly?: boolean }) {
+  return <div className="cap-field-grid">{fields.map(field => <CapabilityField key={field.key} field={field} fieldHintsOnly={fieldHintsOnly} />)}</div>;
 }

@@ -304,7 +304,6 @@ export default function SettingsCredentials({ item, refresh }: { item?: string; 
     <header><h2 ref={heading} tabIndex={-1} id="next-credentials-title">{t('web.credential.section')}</h2>{displayed?.pending_restart && <p className="next-credential-pending" role="status">{t('web.credential.pending_restart')}</p>}</header>
     {loadError && <p className="next-credential-error" role="alert">{t('web.credential.load_failed')} <button type="button" onClick={() => void reload()}>{t('web.action.refresh_all_data_now')}</button></p>}
     {loading && !displayed?.credentials && <p role="status">{t('web.note.loading_2')}</p>}
-    {!draft.canWrite && <p className="next-credential-muted">{draft.writeReason}</p>}
     {!current && pageStatus}
     {ordered.length > 0 && <ul className="next-credentials-list">{ordered.map(name => {
       const row = displayed!.credentials[name];
@@ -337,7 +336,7 @@ export default function SettingsCredentials({ item, refresh }: { item?: string; 
             </section>
             {displayed?.pending_restart && changes && !isReadOnly(selected, current) && <section><h3>{t('web.credential.saved_slots')}</h3><CredentialSlots row={changes} /><p className="next-credential-pending">{t('web.credential.pending_restart')}</p></section>}
             {!isReadOnly(selected, current) && <section><h3>{t('web.credential.manage', { name: credentialName(selected) })}</h3>{editable && view ? <CredentialForm key={`${selected}/${view.revision}`} name={selected} row={planned ?? current} revision={view.revision} busy={busy}
-              onPreview={(payload, slotNumber, auth) => { void prepare(payload, slotNumber, auth); }} /> : <p className="next-credential-muted">{loadError ? t('web.credential.load_failed') : draft.writeReason}</p>}</section>}
+              onPreview={(payload, slotNumber, auth) => { void prepare(payload, slotNumber, auth); }} /> : <p className="next-credential-muted">{loadError ? t('web.credential.load_failed') : t('web.credential.read_only')}</p>}</section>}
           </div>
         </Dialog.Content>
       </Dialog.Portal>}
