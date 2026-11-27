@@ -8,9 +8,9 @@
 
 | 内容 | 位置 | 维护约定 |
 | --- | --- | --- |
-| 源码基线 | Windows 维护分支合并控制中心 PR #35（`b2aba35`），含本地保活与额度别名修复 | 正式二进制从已验证的本地合并提交构建，构建来源与验收见下文 |
+| 源码基线 | `codex/operate-dashboard` 提交 `5d1d308`，正式控制中心为内嵌 Operate 桌面界面 | 正式二进制从已验证的本地源码提交构建，构建来源与验收见下文 |
 | 运行配置 | `runtime/config/config.yaml`、`runtime/config/dashboard.yaml` | Git 忽略；凭证只通过当前用户的 Windows 环境变量注入，密钥覆盖文件留在受 ACL 保护的 runtime |
-| 程序与依赖 | `runtime/bin/v3.10.9+local.dashboard35.2/`、`runtime/bin/pwsh-7.6.9/`、`runtime/bin/qpdf-12.4.2/` | WebSearch 为本地构建的 Windows x86_64 HTTP daemon，PDFium 和许可证取自官方 v3.10.9 包；脚本继续使用项目内 PowerShell，qpdf 由启动脚本加入子进程 PATH |
+| 程序与依赖 | `runtime/bin/v3.10.9+local.operate.4/`、`runtime/bin/pwsh-7.6.9/`、`runtime/bin/qpdf-12.4.2/` | WebSearch 为本地构建的 Windows x86_64 HTTP daemon，PDFium 和许可证取自官方 v3.10.9 包；脚本继续使用项目内 PowerShell，qpdf 由启动脚本加入子进程 PATH |
 | 持久数据 | `runtime/data/` | Dashboard/调用记录、搜索缓存、抓取正文与备份均在此；不要与 Docker 卷并行打开 SQLite |
 | 运行日志 | `runtime/logs/` | 服务 stdout/stderr、监督与停止请求状态 |
 | 迁移与原生备份 | `D:\CodexBackups\websearch-mcpserver\` | 仅当前用户与 SYSTEM 可访问；回退和备份说明见验收记录 |
@@ -120,7 +120,7 @@ Invoke-WebRequest 'http://127.0.0.1:8348/metrics' -UseBasicParsing
 
 真实 MCP 调用、`result_ref` 续读、调用归属、PDF 文本回退与 MinerU 状态均应按照验收记录区分。PDF 文本回退成功不能记为 MinerU 精准解析成功。PZXM 只保留项目路径和本次迁出说明，不再提供日常启停、升级、运行配置或验收入口。
 
-当前安装见 [2026-11-26 控制中心更新](acceptance/2026-11-26-dashboard35.md)。[v3.10.9 Release](https://github.com/daidaiJ/websearch-mcpserver/releases/tag/v3.10.9) · [上游安装说明](https://github.com/daidaiJ/websearch-mcpserver/blob/v3.10.9/docs/installation.md)
+当前安装见 [2026-11-27 Operate 桌面控制中心正式切换](acceptance/2026-11-27-operate4.md)。上一版见 [2026-11-26 控制中心更新](acceptance/2026-11-26-dashboard35.md)。[v3.10.9 Release](https://github.com/daidaiJ/websearch-mcpserver/releases/tag/v3.10.9) · [上游安装说明](https://github.com/daidaiJ/websearch-mcpserver/blob/v3.10.9/docs/installation.md)
 
 ## 历史安装与过程文件清理
 
